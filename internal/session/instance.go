@@ -862,6 +862,12 @@ type Instance struct {
 	// same pass captures afterwards can revert it (review round 3 P2-3).
 	hookLagFlipped bool
 
+	// ackedHookTS is the hook event (unix seconds) the stored row records as
+	// acknowledged, ackedHookApplied the record this object last applied
+	// (attach_ack.go).
+	ackedHookTS      int64
+	ackedHookApplied int64
+
 	// Background work (issue #2473, background_work.go). bgWork is the last
 	// merged pane+transcript verdict; bgWorkActive marks a running status that
 	// exists BECAUSE of it (the foreground turn ended); bgWorkPaneSeenAt is
@@ -2689,6 +2695,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		i.hookStatus, i.hookEvent, i.hookSessionID = "", "", ""
 		i.hookLastUpdate = time.Time{}
 	}
+	i.applyAcknowledgedHookLocked()
 	// Issue #3264: a restart kills the old process inside its own spawn, so
 	// that process's SessionEnd is dated after the spawn began and the rule
 	// above keeps it. While the process the restart started is still alive,
