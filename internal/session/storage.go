@@ -147,6 +147,7 @@ type InstanceData struct {
 	// OpenCode session (persisted for resume after app restart)
 	OpenCodeSessionID  string    `json:"opencode_session_id,omitempty"`
 	OpenCodeDetectedAt time.Time `json:"opencode_detected_at,omitempty"`
+	OpenCodePort       int       `json:"opencode_port,omitempty"`
 	// OpenCodeSessionDir rides the tool_data extras zone, keyed to the id.
 	OpenCodeSessionDir string `json:"opencode_session_dir,omitempty"`
 
@@ -1203,6 +1204,10 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 		inst.AutoLinkedChannels,        // RFC §4.7 (G4/C2 fix)
 		inst.Color,                     // issue #391
 	)
+	toolData, err := writeOpenCodePortToToolData(toolData, inst.OpenCodePort)
+	if err != nil {
+		return nil, fmt.Errorf("persist OpenCode port for %s: %w", inst.ID, err)
+	}
 	// #1143: idle_timeout_secs lives in the tool_data extras zone — outside
 	// the positional MarshalToolData signature so legacy binaries that don't
 	// know the key preserve it via MergeToolDataExtras.
@@ -1437,6 +1442,7 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 			GeminiModel:               geminiModel,
 			OpenCodeSessionID:         opencodeSID,
 			OpenCodeDetectedAt:        opencodeAt,
+			OpenCodePort:              readOpenCodePortFromToolData(r.ToolData),
 			OpenCodeSessionDir:        ReadOpenCodeSessionDirFromToolData(r.ToolData, opencodeSID),
 			CodexSessionID:            codexSID,
 			CodexDetectedAt:           codexAt,
@@ -1597,6 +1603,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			GeminiModel:               geminiModel,
 			OpenCodeSessionID:         opencodeSID,
 			OpenCodeDetectedAt:        opencodeAt,
+			OpenCodePort:              readOpenCodePortFromToolData(r.ToolData),
 			OpenCodeSessionDir:        ReadOpenCodeSessionDirFromToolData(r.ToolData, opencodeSID),
 			CodexSessionID:            codexSID,
 			CodexDetectedAt:           codexAt,
@@ -1966,6 +1973,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			antigravityForkParentID:      antigravityForkParentForLoad(instData.AntigravitySessionID, instData.AntigravityForkParentID),
 			OpenCodeSessionID:            instData.OpenCodeSessionID,
 			OpenCodeDetectedAt:           instData.OpenCodeDetectedAt,
+			OpenCodePort:                 instData.OpenCodePort,
 			OpenCodeSessionDir:           instData.OpenCodeSessionDir,
 			openCodeSessionDirID:         instData.OpenCodeSessionID,
 			CodexSessionID:               instData.CodexSessionID,
