@@ -2491,9 +2491,10 @@ func (c *UserConfig) GetSendTransport() string {
 
 // SendSettings is the [send] section.
 type SendSettings struct {
-	// TagSends prefixes Claude-to-Claude, Pi-to-Pi and Pi-to-Claude sends
-	// with one "[agent-deck from:<sender-id>]" line. Claude reply routing
-	// is automatic; Pi attribution requires an explicit reply. Default true (nil).
+	// TagSends prefixes sends from a session (a shell aside) into a Claude
+	// session, and Pi-to-Pi sends, with one "[agent-deck from:<sender-id>]" line.
+	// A Claude sender's reply routing is automatic; any other sender needs an
+	// explicit reply. Default true (nil).
 	TagSends *bool `toml:"tag_sends,omitempty"`
 }
 
