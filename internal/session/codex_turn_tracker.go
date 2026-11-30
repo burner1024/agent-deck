@@ -127,6 +127,9 @@ func codexRunSignal(childID string, runStart time.Time) string {
 // codexWaitingForTurnEnd keeps a pane-only waiting edge pending while work
 // continues. A stale hook cannot prove completion; an idle composer can, so
 // a dropped notify still reaches the run fallback instead of losing the turn.
+// One idle frame proves nothing: the status that flipped read the same pane,
+// so a working pane misread for a pass or two would pass the probe too. The
+// edge waits until the child has been off running for the fallback delay.
 func (d *TransitionDaemon) codexWaitingForTurnEnd(profile string, inst *Instance, event TransitionNotificationEvent) bool {
 	if !IsCodexCompatible(inst.Tool) || normalizeStatusString(event.ToStatus) != string(StatusWaiting) ||
 		event.Substate == string(SubstateInteractiveMenu) {
@@ -134,7 +137,8 @@ func (d *TransitionDaemon) codexWaitingForTurnEnd(profile string, inst *Instance
 	}
 	hook := strings.TrimSpace(event.LastOutputHash)
 	stale := hook == ""
-	if tr := d.codexTrack(profile, inst.ID, false); tr != nil {
+	tr := d.codexTrack(profile, inst.ID, false)
+	if tr != nil {
 		stale = stale || hook == tr.decidedHook || hook == tr.absorbedHook
 	}
 	if d.notifier != nil {
@@ -144,11 +148,23 @@ func (d *TransitionDaemon) codexWaitingForTurnEnd(profile string, inst *Instance
 	if !stale {
 		return false
 	}
+	if tr != nil && tr.epoch > 0 && event.Timestamp.Sub(tr.lastRunning) < d.codexTurnSettleAfter() {
+		return true
+	}
 	probe := d.codexComposerIdle
 	if probe == nil {
 		probe = codexPaneAtComposer
 	}
 	return !probe(inst)
+}
+
+// codexTurnSettleAfter is how long a Codex child must have been off running
+// before a turn end without fresh hook evidence is recorded.
+func (d *TransitionDaemon) codexTurnSettleAfter() time.Duration {
+	if d.codexFallbackAfter > 0 {
+		return d.codexFallbackAfter
+	}
+	return codexTurnFallbackAfter
 }
 
 // codexTurnGate applies the run rules above to a Codex record about to go to
@@ -266,10 +282,7 @@ func (d *TransitionDaemon) emitCodexTurnFallbacks(profile string, byID map[strin
 	if !notifyEnabled || d.codexTurns == nil {
 		return
 	}
-	after := d.codexFallbackAfter
-	if after <= 0 {
-		after = codexTurnFallbackAfter
-	}
+	after := d.codexTurnSettleAfter()
 	for id, tr := range d.codexTurns[profile] {
 		if tr.epoch == 0 || tr.decidedEpoch == tr.epoch || tr.running ||
 			now.Sub(tr.lastRunning) < after {
