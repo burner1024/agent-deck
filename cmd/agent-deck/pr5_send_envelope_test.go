@@ -42,8 +42,11 @@ func TestPR5_TagSendMessage(t *testing.T) {
 		{name: "non-Claude target", msg: "ls", mod: func(in *sendTagInputs) { in.targetTool = "shell" }, want: "ls"},
 		{name: "codex target", msg: "hi", mod: func(in *sendTagInputs) { in.targetTool = "codex" }, want: "hi"},
 		{name: "shell sender (split pane / shell session)", msg: "hi", mod: func(in *sendTagInputs) { in.senderTool = "shell" }, want: "hi"},
-		{name: "codex sender", msg: "hi", mod: func(in *sendTagInputs) { in.senderTool = "codex" }, want: "hi"},
-		{name: "sender not in the target's registry", msg: "hi", mod: func(in *sendTagInputs) { in.senderTool = "" }, want: "hi"},
+		// A worker's message is not its receiver's human prompt, whatever harness sent it.
+		{name: "codex sender to Claude", msg: "NEED: may I merge?", mod: func(in *sendTagInputs) { in.senderTool = "codex" }, want: "[agent-deck from:sender-1]\nNEED: may I merge?"},
+		{name: "sender not in the target's registry", msg: "hi", mod: func(in *sendTagInputs) { in.senderTool = "" }, want: "[agent-deck from:sender-1]\nhi"},
+		{name: "codex sender to codex unchanged", msg: "hi", mod: func(in *sendTagInputs) { in.senderTool, in.targetTool = "codex", "codex" }, want: "hi"},
+		{name: "codex sender slash command unchanged", msg: "/compact", mod: func(in *sendTagInputs) { in.senderTool = "codex" }, want: "/compact"},
 		{name: "conductor heartbeat", msg: session.ConductorHeartbeatMessagePrefix + " check", want: session.ConductorHeartbeatMessagePrefix + " check"},
 		{name: "already enveloped", msg: "[agent-deck from:other]\nfwd", want: "[agent-deck from:other]\nfwd"},
 	}

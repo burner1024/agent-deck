@@ -22,8 +22,8 @@ type sendTagInputs struct {
 }
 
 // tagSendMessage prepends the sender envelope to ordinary agent-to-agent
-// messages. Claude-to-Claude sends retain automatic reply routing; Pi sends
-// carry source attribution so the receiver can explicitly send a result back.
+// messages. A Claude sender gets automatic reply routing; any other sender
+// carries source attribution so the receiver can explicitly send a result back.
 // The tag is applied before transport and length guards.
 //
 // Human shells, opt-outs, drafts, self-sends, commands, heartbeats and messages
@@ -43,14 +43,16 @@ func tagSendMessage(message string, in sendTagInputs) (string, bool) {
 	return session.SendEnvelope(sender) + "\n" + message, true
 }
 
-// supportsSendAttribution keeps the existing Claude routing contract separate
-// from Pi's source-only attribution. It does not opt Pi into Claude transport,
-// transcript parsing, or automatic reply delivery.
+// supportsSendAttribution tags every send from a session into a Claude target,
+// a sender missing from the target's registry included, so the receiver can tell
+// an agent's message from its human's prompt. A shell sender is a person typing
+// and stays untagged. Only a Claude sender is routed the reply (replySenderFor);
+// Pi additionally tags into Pi.
 func supportsSendAttribution(senderTool, targetTool string) bool {
 	if senderTool == "pi" {
 		return targetTool == "pi" || session.IsClaudeCompatible(targetTool)
 	}
-	return session.IsClaudeCompatible(senderTool) && session.IsClaudeCompatible(targetTool)
+	return senderTool != "shell" && session.IsClaudeCompatible(targetTool)
 }
 
 // sendTagsEnabled resolves [send] tag_sends for one send; an unreadable
