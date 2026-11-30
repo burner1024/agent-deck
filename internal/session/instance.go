@@ -738,6 +738,7 @@ type Instance struct {
 	skipRecoveryTurn            bool        // SkipConductorRecoveryTurn: the next spawn sends no recovery turn
 	restartReason               string      // SetRestartReason: why the next restart happens, for its resume note
 	launchesFresh               atomic.Bool // the command last built starts a new conversation (#2954, fresh_start.go)
+	kickoffPending              atomic.Bool // the next spawn's start carries a kickoff prompt (MarkKickoffPending, fresh_start.go)
 	launchUnrecorded            atomic.Bool // the last launch found no row for its launched tool: the first save writes it
 	configDirLeftToCommand      bool        // the export prefix last built left CLAUDE_CONFIG_DIR to the command (#1822 F3; noteFreshStart)
 	codexStartedGeneration      string
@@ -2344,6 +2345,9 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	}
 	i.retireFastDeathWatchers() // #2805
 	i.setInteractiveShellLaunchEnv()
+	if message != "" {
+		i.MarkKickoffPending()
+	}
 	if antigravityTmuxFork {
 		i.captureAntigravityForkKnownConversations()
 	}

@@ -962,6 +962,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 			exitCLI(1)
 		}
 	} else {
+		if initialMessage != "" {
+			// --no-wait types the kickoff after Start: its boot is no turn either.
+			newInstance.MarkKickoffPending()
+		}
 		if err := creationRollback.run("start session", newInstance.Start); err != nil {
 			out.Error(fmt.Sprintf("failed to start session: %v", err), ErrCodeInvalidOperation)
 			exitCLI(1)

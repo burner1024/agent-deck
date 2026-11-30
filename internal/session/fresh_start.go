@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/asheshgoplani/agent-deck/internal/shellwords"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
@@ -41,11 +43,23 @@ import (
 // an older binary wrote, with no turn_seq, is judged by the rules before it
 // (freshStartTurnSeenLegacy) until it is spent or ages out.
 //
-// Codex records its own start/completion identity instead of turn_seq. It
-// has no boot hook, so only an empty prompt before any observed run since
-// the start, within the boot timeout, can be boot. A changed hook identity
-// or an observed run spends its token even when notify was dropped. An
-// embedded kickoff keeps the token too: its hook evidence can follow the boot.
+// A fresh Codex start gets a token too, when its turns reach this host: local,
+// run by a plain launcher, the agent-deck notify hook installed in its
+// CODEX_HOME (codexTurnsObservable). Codex has no turn_seq and no boot hook, so
+// the token keeps the hook file's Codex turn identity, which notify changes at
+// every turn end and Codex's own hooks at every turn start; and Codex's pane
+// has no empty-prompt reading, so any recognisable non-menu, non-error pane
+// at waiting or idle with that identity unchanged is the boot. The boot
+// itself reads running first, so a run the daemon saw before the boot proves
+// nothing: the first boot verdict stamps the token (BootAt), and a run seen
+// after it is the first turn leaving that prompt, news even if its notify
+// was dropped.
+//
+// A start that carries the child's first prompt (launch -m, -message-file, a
+// queued or no-wait start, a prompt embedded in Codex's command line) marks
+// its token Kickoff. Its arrival at the prompt before that turn is not even an
+// info line: the parent asked for the turn and hears of it when it ends, so
+// the edge is dropped and the token kept until the turn shows.
 
 // freshStartDir holds the tokens under the runtime data dir.
 const freshStartDir = "fresh-start"
@@ -59,13 +73,21 @@ type freshStartToken struct {
 	// lower one), and either way something happened. Nil on a token written
 	// before the judge read it: one at 0 left the field out.
 	TurnSeq *uint64 `json:"turn_seq,omitempty"`
-	// Codex records the start/completion identity, not the generic hook
-	// sequence, which also advances for events unrelated to turns.
+	// Codex is the hook file's Codex turn identity at the start, for a Codex
+	// child (codexTurnsObservable).
 	Codex *freshStartCodexTurn `json:"codex,omitempty"`
 	// OpenCode records a message or execution identity, not stream liveness.
 	OpenCode *freshStartOpenCodeTurn `json:"opencode,omitempty"`
+	// Kickoff reports that the start carries the child's first prompt: its
+	// boot is dropped, not reported as an info line.
+	Kickoff bool `json:"kickoff,omitempty"`
+	// BootAt is when the daemon first judged the child at its boot prompt.
+	BootAt time.Time `json:"boot_at,omitzero"`
 }
 
+// freshStartCodexTurn is the Codex turn identity the hook file holds: the
+// start and completion sequences of Codex's hooks and the generations notify
+// and those hooks stamp. Any change is a turn.
 type freshStartCodexTurn struct {
 	StartedSequence     uint64 `json:"started_sequence"`
 	CompletedSequence   uint64 `json:"completed_sequence"`
@@ -74,13 +96,16 @@ type freshStartCodexTurn struct {
 }
 
 func readFreshStartCodexTurn(id string) freshStartCodexTurn {
-	if hs := readHookStatusFile(id); hs != nil {
-		return freshStartCodexTurn{
-			StartedSequence: hs.CodexStartedSequence, CompletedSequence: hs.CodexCompletedSequence,
-			StartedGeneration: hs.CodexStartedGeneration, CompletedGeneration: hs.CodexCompletedGeneration,
-		}
+	hs := readHookStatusFile(id)
+	if hs == nil {
+		return freshStartCodexTurn{}
 	}
-	return freshStartCodexTurn{}
+	return freshStartCodexTurn{
+		StartedSequence:     hs.CodexStartedSequence,
+		CompletedSequence:   hs.CodexCompletedSequence,
+		StartedGeneration:   hs.CodexStartedGeneration,
+		CompletedGeneration: hs.CodexCompletedGeneration,
+	}
 }
 
 // codexFreshStartObservable accepts the binary or its configured executable and known switches
@@ -109,6 +134,19 @@ func codexFreshStartObservable(command string) bool {
 	return true
 }
 
+// codexTurnsObservable reports whether every turn end of i's Codex process
+// reaches i's hook file: a Codex child not over SSH or in a sandbox, whose
+// wrapper, if any, only appends known switches (codexWrapperObservable), with
+// the agent-deck notify hook in the config.toml of the CODEX_HOME it runs
+// under.
+func codexTurnsObservable(i *Instance) bool {
+	if !IsCodexCompatible(i.Tool) || i.SSHHost != "" || i.IsSandboxed() || !codexWrapperObservable(i) {
+		return false
+	}
+	home := i.ResolvedCodexHome()
+	return home != "" && codexNotifyInstalled(filepath.Join(home, "config.toml"))
+}
+
 // codexWrapperObservable accepts no wrapper, or one that only appends those
 // switches to the command: `launch -cmd 'codex --yolo'` keeps "{command} --yolo".
 // Any other wrapper may run Codex elsewhere or give it a prompt.
@@ -128,6 +166,23 @@ func codexWrapperObservable(i *Instance) bool {
 		return false
 	}
 	return codexFreshStartObservable("codex" + rest)
+}
+
+// codexNotifyInstalled reports whether the Codex config at path runs
+// `agent-deck codex-notify` as its notify program, the shape
+// `agent-deck codex-hooks install` writes.
+func codexNotifyInstalled(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		Notify []string `toml:"notify"`
+	}
+	if _, err := toml.Decode(string(data), &cfg); err != nil {
+		return false
+	}
+	return len(cfg.Notify) == 2 && cfg.Notify[0] == "agent-deck" && cfg.Notify[1] == "codex-notify"
 }
 
 // freshStartObservable reports whether claudeCmd runs the claude binary itself
@@ -156,35 +211,35 @@ func freshStartCommandObservable(command string) bool {
 
 // noteFreshStart writes i's token before the spawn when the command just built
 // starts a new conversation (launchesFresh, consumed here) whose turns this
-// host sees. Otherwise it removes a stale one.
+// host sees (claudeTurnSeqObservable, codexTurnsObservable, a local
+// OpenCode). Otherwise it removes a stale one. A kickoff marked for this
+// start (kickoffPending) is consumed here too.
 func noteFreshStart(i *Instance, now time.Time) {
 	fresh := i.launchesFresh.Swap(false)
+	kickoff := i.kickoffPending.Swap(false)
 	clearFreshStartToken(i.ID)
 	if !fresh {
 		return
 	}
-	if IsCodexCompatible(i.Tool) {
-		if i.SSHHost != "" || i.IsSandboxed() || !codexWrapperObservable(i) {
-			return
-		}
+	switch {
+	case IsCodexCompatible(i.Tool) && codexTurnsObservable(i):
 		turn := readFreshStartCodexTurn(i.ID)
-		writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, Codex: &turn})
-		return
-	}
-	if i.Tool == "opencode" {
-		if i.notLocal() || i.hasEffectiveWrapper() {
-			return
-		}
+		writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, Codex: &turn, Kickoff: kickoff})
+	case i.Tool == "opencode" && !i.notLocal() && !i.hasEffectiveWrapper():
 		previous := readOpenCodeTurn(i.ID)
 		writeTokenFile(openCodeTurnDir, i.ID, ".json", openCodeTurnObservation{At: now, TurnID: previous.TurnID})
-		writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, OpenCode: &freshStartOpenCodeTurn{TurnID: previous.TurnID}})
-		return
+		writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, OpenCode: &freshStartOpenCodeTurn{TurnID: previous.TurnID}, Kickoff: kickoff})
+	case IsClaudeCompatible(i.Tool) && claudeTurnSeqObservable(i):
+		seq := readHookTurnSeq(i.ID)
+		writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, SessionID: i.ClaudeSessionID, TurnSeq: &seq, Kickoff: kickoff})
 	}
-	if !claudeTurnSeqObservable(i) {
-		return
-	}
-	seq := readHookTurnSeq(i.ID)
-	writeTokenFile(freshStartDir, i.ID, ".json", freshStartToken{At: now, SessionID: i.ClaudeSessionID, TurnSeq: &seq})
+}
+
+// MarkKickoffPending records that the next spawn's start carries the child's
+// first prompt, delivered at or after the start (StartWithMessage, or a
+// `launch --no-wait` that types it after Start). noteFreshStart consumes it.
+func (i *Instance) MarkKickoffPending() {
+	i.kickoffPending.Store(true)
 }
 
 // claudeTurnSeqObservable reports whether every turn of i's Claude process
@@ -250,8 +305,9 @@ func hookEventSince(hs *HookStatus, tok freshStartToken) bool {
 
 // freshStartTurnSeen reports a turn since the start: the hook file's
 // turn_seq is not the token's (higher: a turn; lower: the hook file was
-// recreated, so something happened), or the conversation moved. A token with
-// no turn_seq, Codex or OpenCode identity is judged by freshStartTurnSeenLegacy.
+// recreated, so something happened), or the conversation moved. A Codex or
+// OpenCode token compares that tool's turn identity instead. A token with
+// none of them is judged by freshStartTurnSeenLegacy.
 func freshStartTurnSeen(inst *Instance, tok freshStartToken) bool {
 	if tok.Codex != nil {
 		return readFreshStartCodexTurn(inst.ID) != *tok.Codex
@@ -340,22 +396,18 @@ const (
 // unchanged, looking like the boot. The boot timeout
 // bounds both waits: past it the empty prompt or an unrecognised pane spends
 // the token and is news, so a later prompt adds no line after it.
+//
+// A Codex token reads its pane once: Codex draws no empty-prompt cue, so
+// nothing cached or a pane the classifier recognises nothing in is the boot,
+// and a menu or an error banner is news. A run the daemon saw after the boot
+// verdict (codexRanSinceBoot) is a turn even with the identity unchanged.
 func (d *TransitionDaemon) judgeFreshStart(profile string, inst *Instance, to string, ts time.Time, substate string) (freshStartToken, freshStartVerdict) {
 	tok, ok := readFreshStartToken(inst.ID)
 	if !ok || ts.Before(tok.At.Truncate(time.Second)) {
 		return tok, freshStartNews
 	}
 	st := normalizeStatusString(to)
-	// Codex has no SessionStart proof that its hooks fire. An observed run
-	// since the start is news even if notify was dropped and the hook identity
-	// stayed unchanged. Prefer an extra wake over hiding that turn's end.
-	codexRan := false
-	if tok.Codex != nil {
-		if tr := d.codexTrack(profile, inst.ID, false); tr != nil {
-			codexRan = !tr.lastRunning.IsZero() && !tr.lastRunning.Before(tok.At)
-		}
-	}
-	if st == string(StatusError) || freshStartTurnSeen(inst, tok) || codexRan {
+	if st == string(StatusError) || freshStartTurnSeen(inst, tok) || d.codexRanSinceBoot(profile, inst.ID, tok) {
 		spendFreshStartToken(inst.ID, tok)
 		return tok, freshStartNews
 	}
@@ -388,15 +440,19 @@ func (d *TransitionDaemon) judgeFreshStart(profile string, inst *Instance, to st
 			return tok, freshStartNotYet
 		}
 	}
-	switch tmux.Substate(substate) {
-	case tmux.SubstateIdleAtEmptyPrompt:
-		if tok.Codex != nil {
+	if tok.Codex != nil {
+		switch tmux.Substate(substate) {
+		case tmux.SubstateNone, tmux.SubstateIdleAtEmptyPrompt:
 			if expired {
 				spendFreshStartToken(inst.ID, tok)
 				return tok, freshStartNews
 			}
 			return tok, freshStartBoot
 		}
+		return tok, freshStartNews
+	}
+	switch tmux.Substate(substate) {
+	case tmux.SubstateIdleAtEmptyPrompt:
 		if freshStartHooksSeen(inst, tok) {
 			return tok, freshStartBoot
 		}
@@ -415,13 +471,43 @@ func (d *TransitionDaemon) judgeFreshStart(profile string, inst *Instance, to st
 	return tok, freshStartNews
 }
 
+// codexRanSinceBoot reports a Codex run the daemon saw after tok's boot
+// verdict: the child left its boot prompt, so the turn it ran is news. Before
+// the boot verdict a run is the boot's own and proves nothing.
+func (d *TransitionDaemon) codexRanSinceBoot(profile, id string, tok freshStartToken) bool {
+	if tok.Codex == nil || tok.BootAt.IsZero() {
+		return false
+	}
+	tr := d.codexTrack(profile, id, false)
+	return tr != nil && tr.lastRunning.After(tok.BootAt)
+}
+
+// markFreshStartBoot stamps tok's first boot verdict at at, the pass that saw
+// the child at its prompt, unless a newer start replaced tok since it was read.
+func markFreshStartBoot(id string, tok freshStartToken, at time.Time) {
+	if !tok.BootAt.IsZero() {
+		return
+	}
+	if cur, ok := readFreshStartToken(id); ok && cur.At.Equal(tok.At) && cur.BootAt.IsZero() {
+		cur.BootAt = at
+		writeTokenFile(freshStartDir, id, ".json", cur)
+	}
+}
+
 // emitFreshStartBoot is emitTurn's result for a fresh child at its prompt: one
 // info line for a parented child. Like the restart's line it goes past the
 // notifier's dedup state, under its own identity in the inbox: the same line
-// committed again, pending or consumed, is not written twice.
+// committed again, pending or consumed, is not written twice. A start that
+// carries a kickoff writes nothing: that turn's end is what the parent waits
+// for.
 func (d *TransitionDaemon) emitFreshStartBoot(inst *Instance, event TransitionNotificationEvent, tok freshStartToken, selfConductor bool) TransitionNotificationEvent {
+	markFreshStartBoot(inst.ID, tok, event.Timestamp)
 	event.DeliveryResult = transitionDeliveryDropped
 	if selfConductor || inst.ReportTargetID() == "" {
+		return event
+	}
+	if tok.Kickoff {
+		_ = BumpInboxStats(strings.TrimSpace(inst.ParentSessionID), func(s *InboxStats) { s.NoiseSuppressed++ })
 		return event
 	}
 	event.Tier = TurnTierInfo

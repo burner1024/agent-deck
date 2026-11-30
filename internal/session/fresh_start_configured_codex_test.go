@@ -20,6 +20,7 @@ func TestFreshStartConfiguredCodexExecutable(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			home := isolatedHomeDir(t)
 			writeConfigTOML(t, home, "[codex]\ncommand = \""+c.configured+"\"\n")
+			installCodexNotify(t)
 			inst := newGuardInstance(t, home)
 			inst.ID = "configured-codex"
 			inst.Tool, inst.Command = "codex", c.command

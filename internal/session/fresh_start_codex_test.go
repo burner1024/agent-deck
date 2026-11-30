@@ -8,6 +8,7 @@ import (
 
 func TestFreshStartCodexEmbeddedKickoffToken(t *testing.T) {
 	home := isolatedHomeDir(t)
+	installCodexNotify(t)
 	inst := NewInstanceWithTool("fresh-codex", home, "codex")
 	inst.Command = "codex"
 	inst.Wrapper = "{command} --dangerously-bypass-approvals-and-sandbox"
@@ -23,6 +24,7 @@ func TestFreshStartCodexEmbeddedKickoffToken(t *testing.T) {
 
 func TestFreshStartCodexEmbeddedKickoffBoot(t *testing.T) {
 	f := newTurnTestFixture(t)
+	installCodexNotify(t)
 	st := stubRestartPIDs(t)
 	st.substate = string(SubstateIdleAtEmptyPrompt)
 	f.child.Tool = "codex"
@@ -74,11 +76,15 @@ func TestFreshStartCodexBoot(t *testing.T) {
 		{name: "start generation changed", hook: `{"status":"running","codex_started_generation":"next"}`, want: "urgent: "},
 		{name: "legacy completion generation changed", hook: `{"status":"waiting","event":"agent-turn-complete","codex_completed_generation":"next"}`, want: "urgent: "},
 		{name: "generic hook noise", hook: `{"status":"waiting","sequence":99}`, want: freshStartLine, left: true},
-		{name: "kickoff notify dropped", run: true, want: "urgent: "},
+		// A run seen before the child first reached its prompt is the boot's own
+		// (Codex reads running while it draws its composer): still the boot. A
+		// run after it is the kickoff turn (TestKickoffBoot_Codex).
+		{name: "a run before the boot", run: true, want: freshStartLine, left: true},
 		{name: "boot timeout", age: 3 * time.Minute, want: "urgent: "},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newTurnTestFixture(t)
+			installCodexNotify(t)
 			st := stubRestartPIDs(t)
 			st.substate = string(SubstateIdleAtEmptyPrompt)
 			// The pane is at its empty composer: the waiting-edge probe agrees.
@@ -150,6 +156,7 @@ func TestFreshStartCodexCommandGate(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home := isolatedHomeDir(t)
+			installCodexNotify(t)
 			inst := NewInstanceWithTool("fresh-codex", home, "codex")
 			if c.setup != nil {
 				c.setup(inst)
