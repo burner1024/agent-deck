@@ -647,6 +647,11 @@ func TestIdentityRemote_SSHPayloadSurvivesNonPosixLoginShell(t *testing.T) {
 // the block (no other part of the launch carries skill names).
 func writeSkills(t *testing.T, project string, n int, name func(int) string) {
 	t.Helper()
+	// identityTestInstance shares one project path: a manifest written there stays
+	// attached to every later identity test in the process (golden diffs on re-runs).
+	if project == identityTestInstance("").ProjectPath {
+		t.Fatalf("writeSkills: give the instance its own t.TempDir() project, not the shared %s", project)
+	}
 	if err := os.MkdirAll(project, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -713,6 +718,7 @@ func TestIdentityRemote_SizeCapDegradesInsteadOfBreaking(t *testing.T) {
 func TestBuildIdentityPrompt_SkillNamesAreOneLine(t *testing.T) {
 	identityTestEnv(t)
 	inst := identityTestInstance("claude")
+	inst.ProjectPath = filepath.Join(t.TempDir(), "proj")
 	writeSkills(t, inst.ProjectPath, 2, func(k int) string { return []string{"bad\x00name\rx", "\n"}[k] })
 	got := inst.BuildIdentityPrompt()
 	if strings.ContainsAny(got, "\x00\r") || !strings.Contains(got, "Attached to this session now: bad name x (") {
