@@ -140,6 +140,26 @@ func (e *deliveryEnv) wantQuietBoot(parent *fakeTarget, child *fakeTarget, when 
 	}
 }
 
+// bootJudged reports whether the daemon has judged the child's fresh start at
+// its prompt: it stamps the start's token (fresh-start/<id>.json) with boot_at,
+// whether or not that edge wrote a record.
+func (e *deliveryEnv) bootJudged(id string) bool {
+	judged := false
+	_ = filepath.WalkDir(e.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Base(path) != id+".json" || filepath.Base(filepath.Dir(path)) != "fresh-start" {
+			return nil
+		}
+		var tok struct {
+			BootAt time.Time `json:"boot_at"`
+		}
+		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &tok) == nil && !tok.BootAt.IsZero() {
+			judged = true
+		}
+		return nil
+	})
+	return judged
+}
+
 func urgentWith(text string) func([]map[string]any) bool {
 	return func(r []map[string]any) bool {
 		for _, rec := range r {
@@ -154,9 +174,9 @@ func urgentWith(text string) func([]map[string]any) bool {
 
 // The issue's sequence through the real `launch -m`: the child reaches its
 // prompt, the daemon sees it there before the kickoff is in the transcript,
-// then the kickoff's turn runs and ends. The boot is one info line and blocks
-// nothing; the kickoff's own turn still blocks the parent's Stop with its
-// reply.
+// then the kickoff's turn runs and ends. A start carrying a kickoff records no
+// boot (the parent waits for the kickoff's turn) and blocks nothing; the
+// kickoff's own turn still blocks the parent's Stop with its reply.
 func TestIssue2954_LaunchBootIsQuietKickoffTurnIsUrgent(t *testing.T) {
 	t.Parallel()
 	e := newRestartEnv(t)
@@ -164,9 +184,17 @@ func TestIssue2954_LaunchBootIsQuietKickoffTurnIsUrgent(t *testing.T) {
 	kickoff := deliveryToken("KICKOFF")
 	child := e.launchChild("child", parent, kickoff+" reply pong", ".fake-hold-submit")
 	issue2530WaitFor(t, 30*time.Second, "the launch to type the kickoff", func() bool { return child.held(kickoff) })
-	e.waitRecords(parent, child.fakeTarget, 20*time.Second, func(r []map[string]any) bool { return len(r) >= 1 })
-	time.Sleep(quietWindow) // a negative check: nothing more arrives over the next passes
-	e.wantQuietBoot(parent, child.fakeTarget, "before the kickoff reached the transcript")
+	// Either the stamp or a record ends the wait: a boot record is the failure.
+	issue2530WaitFor(t, 30*time.Second, "the daemon to judge the child's boot", func() bool {
+		return e.bootJudged(child.id) || len(e.pendingFrom(parent.id, child.id)) > 0
+	})
+	time.Sleep(quietWindow) // a negative check: nothing arrives over the next passes
+	if recs := e.pendingFrom(parent.id, child.id); len(recs) != 0 {
+		t.Fatalf("before the kickoff reached the transcript: want no record from the child's boot, got %v", recs)
+	}
+	if out := e.stopHook(parent); strings.Contains(out, "block") {
+		t.Fatalf("the parent's Stop must not block on the child's boot, got %s", out)
+	}
 
 	// The kickoff reaches the transcript and its turn runs.
 	if err := os.Remove(filepath.Join(child.project, ".fake-hold-submit")); err != nil {
