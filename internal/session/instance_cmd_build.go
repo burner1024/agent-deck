@@ -1167,6 +1167,9 @@ func (i *Instance) ResolvedCodexHome() string {
 // Resume: codex resume <session-id> or codex resume --last
 // Also sources .env files from [shell].env_files
 func (i *Instance) buildCodexCommand(baseCommand string) string {
+	// #2954: set by the fresh branch at the end, which starts a new
+	// conversation; the spawn records it (noteFreshStart).
+	i.launchesFresh.Store(false)
 	if !IsCodexCompatible(i.Tool) {
 		return baseCommand
 	}
@@ -1271,6 +1274,7 @@ func (i *Instance) buildCodexCommand(baseCommand string) string {
 			command, yoloFlag, modelFlag, reasoningFlag, identityFlag, shellescape.Quote(i.CodexSessionID))
 	}
 
+	i.launchesFresh.Store(codexLauncherObservable(command))
 	return envPrefix + command + yoloFlag + modelFlag + reasoningFlag + identityFlag
 }
 
