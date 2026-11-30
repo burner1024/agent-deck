@@ -53,12 +53,15 @@ func installCodexNotify(t *testing.T) {
 	t.Setenv("CODEX_HOME", dir)
 }
 
-// stubPaneSubstate makes the daemon's one pane read return *sub.
+// stubPaneSubstate makes the daemon's pane substate return *sub, both the live
+// read and the one the last status pass cached: in production both read the
+// same instance substate.
 func stubPaneSubstate(t *testing.T, sub *string) {
 	t.Helper()
-	old := restartPaneSubstate
+	old, oldCached := restartPaneSubstate, turnCachedSubstate
 	restartPaneSubstate = func(*Instance) string { return *sub }
-	t.Cleanup(func() { restartPaneSubstate = old })
+	turnCachedSubstate = func(*Instance) Substate { return Substate(*sub) }
+	t.Cleanup(func() { restartPaneSubstate, turnCachedSubstate = old, oldCached })
 }
 
 func TestKickoffBoot_Codex(t *testing.T) {
@@ -143,6 +146,8 @@ func TestKickoffBoot_CodexPastTheBootTimeout(t *testing.T) {
 	f.codexKickoffStart(t0.Add(-3*time.Minute), true)
 	f.pass(t, "running", t0)
 	f.pass(t, "waiting", t0.Add(time.Second))
+	// No hook evidence: the edge is recorded once the pane has settled.
+	f.pass(t, "waiting", t0.Add(codexTurnFallbackAfter+2*time.Second))
 	if got := f.pendingRecords(t); strings.Join(got, "\n") != "urgent: waiting" {
 		t.Fatalf("records %q, want the waiting edge", got)
 	}

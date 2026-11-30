@@ -37,6 +37,42 @@ func TestCodexWaitingBackgroundDoesNotRepeatTurn(t *testing.T) {
 	}
 }
 
+// A working pane read as idle for a pass or two (the composer probe agrees
+// with the status that misread it) is no turn end: with the hook still on
+// the last turn, each flip used to post an urgent waiting record.
+func TestCodexPaneFlickerMidTurnPostsNoRecord(t *testing.T) {
+	f := newCodexTurnFixture(t, "codex")
+	now := time.Now()
+	f.pass(t, "running", now)
+	f.writeHook(t, "turn-a", now)
+	f.pass(t, "waiting", now.Add(time.Second))
+	if got := f.records(t); got != 1 {
+		t.Fatalf("completed turn: %d records, want 1", got)
+	}
+	t1 := now.Add(time.Minute)
+	f.pass(t, "running", t1)
+	// Each misread lasts under the settle delay, then the pane reads running.
+	for i := 0; i < 5; i++ {
+		at := t1.Add(time.Duration(10*i) * time.Second)
+		f.pass(t, "waiting", at.Add(2*time.Second))
+		f.pass(t, "waiting", at.Add(4*time.Second))
+		f.pass(t, "running", at.Add(10*time.Second))
+	}
+	if got := f.records(t); got != 1 {
+		t.Fatalf("pane flicker mid-turn: %d records, want 1", got)
+	}
+	// The turn then ends and its notify is dropped: once the pane has sat at
+	// the composer past the fallback delay, the turn is recorded once.
+	end := t1.Add(time.Minute)
+	f.pass(t, "running", end)
+	f.pass(t, "waiting", end.Add(time.Second))
+	f.pass(t, "waiting", end.Add(codexTurnFallbackAfter+time.Second))
+	f.pass(t, "waiting", end.Add(codexTurnFallbackAfter+3*time.Second))
+	if got := f.records(t); got != 2 {
+		t.Fatalf("turn end with a dropped notify: %d records, want 2", got)
+	}
+}
+
 func TestCodexWaitingWithoutCompletionStaysPending(t *testing.T) {
 	f := newCodexTurnFixture(t, "codex")
 	f.idle = false

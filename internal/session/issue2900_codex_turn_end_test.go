@@ -304,7 +304,8 @@ func TestIssue2900_CodexFastFollowUpTurnAfterRunSignalIsRecorded(t *testing.T) {
 	f := newCodexTurnFixture(t, "codex")
 	t0 := time.Now()
 	f.pass(t, "running", t0)
-	f.pass(t, "waiting", t0.Add(5*time.Second)) // no hook at all: run signal
+	// No hook at all: a run signal, recorded once the pane has settled.
+	f.pass(t, "waiting", t0.Add(codexTurnFallbackAfter+2*time.Second))
 	if got := f.records(t); got != 1 {
 		t.Fatalf("turn A: %d records, want 1", got)
 	}
