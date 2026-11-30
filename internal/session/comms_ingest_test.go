@@ -644,6 +644,9 @@ func TestCommsIngest_ConflictingIdentityIsQuarantined(t *testing.T) {
 // edge, and shutdown releases the ledger and its lock.
 func TestCommsIngest_ProductionWiringAndShutdown(t *testing.T) {
 	f := newCommsFixture(t)
+	// The fixture spools the Codex notify but writes no hook file and has no
+	// pane: say the Codex child sits at its composer, as it does at a turn end.
+	f.d.codexComposerIdle = func(*Instance) bool { return true }
 	f.appendTurn(t, fxHuman("u0", "go"), fxAssistantText("a0", "Claude done."))
 	spoolTurn(t, CommsSpoolEntry{Harness: "claude", Event: "Stop", Instance: f.child.ID, Text: "Claude done.", TranscriptPath: f.transcript})
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "th", TurnID: "t9", Text: "Codex done.", Prompt: "go"})
