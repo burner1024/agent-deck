@@ -119,6 +119,51 @@ func TestIssue2836CodexTurnTookInputSince(t *testing.T) {
 				issue2836UserItem("turn-other", later),
 			},
 		},
+		// A turn Codex opened with no user input (a goal continuation, a mail
+		// wake): the steer is the turn's only input, after the model's output.
+		{
+			name: "turn opened without input: a steer after the model's reply",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				`{"timestamp":"` + issue2836Stamp(start.Add(time.Second)) + `","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-t","item":{"type":"AgentMessage","id":"a1"}}}`,
+				issue2836UserItem("turn-t", later),
+			},
+			want: true,
+		},
+		{
+			name: "turn opened without input: a steer in both encodings after a tool call",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				`{"timestamp":"` + issue2836Stamp(start.Add(time.Second)) + `","type":"response_item","payload":{"type":"function_call","name":"exec"}}`,
+				issue2836UserEvent(later),
+				issue2836UserItem("", later.Add(time.Millisecond)),
+			},
+			want: true,
+		},
+		{
+			name: "turn opened without input: a steer recorded before the marker",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				`{"timestamp":"` + issue2836Stamp(start.Add(100*time.Millisecond)) + `","type":"response_item","payload":{"type":"reasoning"}}`,
+				issue2836UserItem("turn-t", since.Add(-time.Millisecond)),
+			},
+		},
+		{
+			name: "the opening input is not taken up by the reply after it",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				issue2836UserItem("turn-t", since.Add(time.Millisecond)),
+				`{"timestamp":"` + issue2836Stamp(later) + `","type":"response_item","payload":{"type":"message","role":"assistant"}}`,
+			},
+		},
+		{
+			name: "a user message response item is no model output",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				`{"timestamp":"` + issue2836Stamp(start.Add(100*time.Millisecond)) + `","type":"response_item","payload":{"type":"message","role":"user"}}`,
+				issue2836UserItem("turn-t", later),
+			},
+		},
 		{
 			name: "no turn start",
 			lines: []string{

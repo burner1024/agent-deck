@@ -60,6 +60,7 @@ type codexRolloutRecord struct {
 	Type      string `json:"type"`
 	Payload   struct {
 		Type             string  `json:"type"`
+		Role             string  `json:"role"`
 		TurnID           string  `json:"turn_id"`
 		LastAgentMessage *string `json:"last_agent_message"`
 		Item             struct {
@@ -229,13 +230,41 @@ func codexUserInputEncoding(record codexRolloutRecord) string {
 	return ""
 }
 
+// codexModelOutput reports whether a rollout record is the model's own output:
+// a reply, reasoning or a tool call, in the response-item, event or item form.
+func codexModelOutput(record codexRolloutRecord) bool {
+	switch record.Type {
+	case "response_item":
+		switch record.Payload.Type {
+		case "message":
+			return record.Payload.Role == "assistant"
+		case "reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call":
+			return true
+		}
+	case "event_msg":
+		switch record.Payload.Type {
+		case "agent_message", "agent_reasoning", "exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin", "web_search_begin":
+			return true
+		case "item_completed", "item_started":
+			switch record.Payload.Item.Type {
+			case "AgentMessage", "Reasoning", "CommandExecution", "FileChange", "McpToolCall", "WebSearch":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // codexTurnTookInputSinceFromRollout reports whether turnID is the newest turn
 // in the rollout and took up user input recorded at or after since, beyond
 // the input that opened it (issue #2836). Codex starts no turn for input sent
 // while a turn runs; the running turn records it as one more user input. The
-// earliest input of each encoding in the turn is its opening input. Only
-// record types, turn ids and timestamps are read. A turn start beyond the
-// scan window, or a newer turn, reports false.
+// earliest input of each encoding in the turn is its opening input, unless the
+// model's own output comes before it: Codex also starts turns with no user
+// input (an automatic turn: a goal continuation, a mail wake, a recovery), and
+// there the first input is a steer. Only record types, roles, turn ids and
+// timestamps are read. A turn start beyond the scan window, or a newer turn,
+// reports false.
 func codexTurnTookInputSinceFromRollout(path, turnID string, since time.Time) (bool, error) {
 	return codexTurnTookInputSinceFromRolloutWithin(path, turnID, since, codexTurnGenerationScanMaxBytes)
 }
@@ -247,20 +276,33 @@ func codexTurnTookInputSinceFromRollout(path, turnID string, since time.Time) (b
 func codexTurnTookInputSinceFromRolloutWithin(path, turnID string, since time.Time, maxScan int64) (bool, error) {
 	took := false
 	_, err := scanCodexRolloutBackwardBounded(path, codexTurnGenerationInitialScanBytes, maxScan, func() func(codexRolloutRecord) bool {
-		// Newest first: the last time kept per encoding is the opening input.
-		inputs := map[string][]time.Time{}
+		// Newest first; the turn is judged in file order at its start.
+		type turnRecord struct {
+			encoding string // "" for the model's output
+			at       time.Time
+		}
+		var records []turnRecord
 		return func(record codexRolloutRecord) bool {
 			if isCodexTurnStart(record) {
 				if record.Payload.TurnID == turnID {
-					for _, times := range inputs {
-						for _, at := range times[:len(times)-1] {
-							if !at.Before(since) {
-								took = true
-							}
+					output, opened := false, map[string]bool{}
+					for n := len(records) - 1; n >= 0; n-- {
+						r := records[n]
+						switch {
+						case r.encoding == "":
+							output = true
+						case !output && !opened[r.encoding]:
+							opened[r.encoding] = true // the input that opened the turn
+						case !r.at.Before(since):
+							took = true
 						}
 					}
 				}
 				return true
+			}
+			if codexModelOutput(record) {
+				records = append(records, turnRecord{})
+				return false
 			}
 			encoding := codexUserInputEncoding(record)
 			if encoding == "" || (record.Payload.TurnID != "" && record.Payload.TurnID != turnID) {
@@ -269,7 +311,7 @@ func codexTurnTookInputSinceFromRolloutWithin(path, turnID string, since time.Ti
 			// An unreadable timestamp keeps its place as an input but is
 			// the zero time, so it never counts as later.
 			at, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
-			inputs[encoding] = append(inputs[encoding], at)
+			records = append(records, turnRecord{encoding: encoding, at: at})
 			return false
 		}
 	})
