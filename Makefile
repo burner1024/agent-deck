@@ -1,4 +1,4 @@
-.PHONY: bench-fleet bench-ops build run install install-user uninstall uninstall-user clean dev release-ready changelog-release release-local dist-local test test-perf bench fmt lint ci css tools css-verify test-web test-web-unit test-web-e2e test-web-install goldens-update verify-docker
+.PHONY: bench-fleet bench-ops build run install install-user uninstall uninstall-user clean dev release-ready changelog-release release-local dist-local test test-perf bench fmt ci css tools css-verify test-web test-web-unit test-web-e2e test-web-install goldens-update verify-docker
 
 BINARY_NAME=agent-deck
 BUILD_DIR=./build
@@ -8,7 +8,7 @@ LDFLAGS=-ldflags "-X main.Version=$(VERSION) -X main.BuildDate=$(BUILD_DATE)"
 
 # Tailwind v4 standalone CLI (PERF-01)
 TAILWIND_VERSION=v4.2.2
-# Keep in step with .github/workflows/golangci-lint.yml `version:`.
+# The golangci-lint workflow's `version:`; no local target runs the linter.
 GOLANGCI_LINT_VERSION=v2.14.0
 TAILWIND_BIN=$(HOME)/.local/bin/tailwindcss
 
@@ -183,18 +183,14 @@ bench-fleet:
 fmt:
 	go fmt ./...
 
-# Lint
-lint:
-	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
-
-# Reproduce the CI Go checks in Docker: gofmt, build, vet, golangci-lint and
-# the gotestsum race suite, with versions read from go.mod, this Makefile and
-# go-test.yml. Pass VERIFY_ARGS, e.g.
+# Reproduce the CI Go checks in Docker: gofmt, build, vet and the gotestsum
+# race suite, with versions read from go.mod and go-test.yml. No lint: GitHub's
+# golangci-lint workflow lints every push. Pass VERIFY_ARGS, e.g.
 #   make verify-docker VERIFY_ARGS="--stages test --pkgs ./internal/session/..."
 verify-docker:
 	./scripts/verify-docker.sh $(VERIFY_ARGS)
 
-# Run local CI checks (same as pre-push hook: lint + test + build in parallel)
+# Run local CI checks (same as pre-push hook: css-verify, build, test in order)
 ci:
 	@which lefthook > /dev/null || (echo "ERROR: lefthook not found. Run: brew install lefthook" && exit 1)
 	lefthook run pre-push --force --no-auto-install
