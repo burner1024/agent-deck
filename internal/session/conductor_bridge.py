@@ -4931,6 +4931,7 @@ class MattermostBridge:
             ok, _, _ = send_to_conductor(
                 session_title, message, profile=profile,
                 wait_for_reply=False, reply_callback=late_reply, force_queue=True,
+                source="channel:mattermost",
             )
             await reply(busy_notice if ok else f"[Failed to send message to conductor {target['name']}.]")
             return
@@ -4942,7 +4943,7 @@ class MattermostBridge:
                 functools.partial(
                     send_to_conductor, session_title, message, profile=profile,
                     wait_for_reply=True, response_timeout=RESPONSE_TIMEOUT,
-                    claim_late_reply=True,
+                    claim_late_reply=True, source="channel:mattermost",
                 ),
             )
         finally:

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/triggers"
 )
 
 // Comms redesign PR5: `session send` from inside a session prefixes one
@@ -104,5 +106,68 @@ func TestPR5_SendSenderToolLooksUpRegistry(t *testing.T) {
 	}
 	if got := sendSenderTool("", insts); got != "" {
 		t.Fatalf("no sender must be \"\": %q", got)
+	}
+}
+
+// agency#597: a script's send from outside any session (a systemd unit, cron,
+// --source, a forwarded remote session) is tagged; a person at a shell is not.
+func TestScriptedSendSender(t *testing.T) {
+	cases := []struct {
+		name string
+		src  triggers.Source
+		want string
+	}{
+		{name: "local shell", src: triggers.Source{Kind: triggers.KindCLI, Name: "cli"}, want: ""},
+		{name: "ssh shell", src: triggers.Source{Kind: triggers.KindSSH, Name: "ssh"}, want: ""},
+		{name: "chat bridge (a person's message)", src: triggers.ParseExplicit("channel:mattermost"), want: ""},
+		{name: "systemd unit", src: triggers.Source{Kind: triggers.KindSystemd, Name: "iqueue"}, want: "systemd:iqueue"},
+		{name: "cron job", src: triggers.Source{Kind: triggers.KindCron, Name: "nightly.sh"}, want: "cron:nightly.sh"},
+		{name: "explicit job", src: triggers.ParseExplicit("fleet-ping"), want: "job:fleet-ping"},
+		{name: "forwarded session", src: triggers.ParseExplicit("session:abc-123"), want: "abc-123"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := scriptedSendSender(c.src); got != c.want {
+				t.Fatalf("scriptedSendSender(%+v) = %q, want %q", c.src, got, c.want)
+			}
+		})
+	}
+	// The tag decision itself: an unknown sender into Claude is tagged.
+	got, tagged := tagSendMessage("ping", sendTagInputs{senderID: "systemd:iqueue", targetID: "t", targetTool: "claude", enabled: true})
+	if !tagged || got != "[agent-deck from:systemd:iqueue]\nping" {
+		t.Fatalf("scripted send = %q (tagged %v)", got, tagged)
+	}
+}
+
+func TestRemoteSendSourceArgs(t *testing.T) {
+	sess := triggers.Source{Kind: triggers.KindSession, Name: "conductor-1"}
+	unit := triggers.Source{Kind: triggers.KindSystemd, Name: "iqueue", Inferred: true}
+	cli := triggers.Source{Kind: triggers.KindCLI, Name: "cli"}
+	cases := []struct {
+		name string
+		args []string
+		src  triggers.Source
+		want []string
+	}{
+		{name: "session caller", args: []string{"session", "send", "x", "hi"}, src: sess, want: []string{"session", "send", "--source", "session:conductor-1", "x", "hi"}},
+		{name: "unit caller", args: []string{"session", "send", "--no-wait", "x", "hi"}, src: unit, want: []string{"session", "send", "--source", "systemd:iqueue", "--no-wait", "x", "hi"}},
+		{name: "person at a shell", args: []string{"session", "send", "x", "hi"}, src: cli, want: []string{"session", "send", "x", "hi"}},
+		{name: "own --source kept", args: []string{"session", "send", "--source=job:a", "x", "hi"}, src: sess, want: []string{"session", "send", "--source=job:a", "x", "hi"}},
+		{name: "--no-tag kept", args: []string{"session", "send", "-no-tag", "x", "hi"}, src: sess, want: []string{"session", "send", "-no-tag", "x", "hi"}},
+		{name: "--draft kept", args: []string{"session", "send", "--draft", "x", "hi"}, src: sess, want: []string{"session", "send", "--draft", "x", "hi"}},
+		{name: "flag-shaped text after --", args: []string{"session", "send", "x", "--", "--no-tag"}, src: sess, want: []string{"session", "send", "--source", "session:conductor-1", "x", "--", "--no-tag"}},
+		{name: "not a send", args: []string{"session", "show", "x"}, src: sess, want: []string{"session", "show", "x"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := remoteSendSourceArgs(c.args, c.src)
+			if strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
+				t.Fatalf("remoteSendSourceArgs(%q) = %q, want %q", c.args, got, c.want)
+			}
+		})
+	}
+	// The forwarded value names the session on the remote.
+	if got := scriptedSendSender(triggers.ParseExplicit(sess.ID())); got != "conductor-1" {
+		t.Fatalf("forwarded session parses to %q", got)
 	}
 }
