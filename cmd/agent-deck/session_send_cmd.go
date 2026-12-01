@@ -290,8 +290,14 @@ func handleSessionSend(profile string, args []string) {
 	// PR5 of the comms redesign: tag an agent-originated send with the
 	// sender's id. The queue worker delivers a message tagged when queued.
 	senderID := sendSenderID()
+	tagSender := senderID
+	if tagSender == "" {
+		// Outside a session: a script's send (unit, cron, --source) is
+		// tagged with its source; a person at a shell stays untagged.
+		tagSender = scriptedSendSender(triggers.Resolve(*sourceFlag, "", triggers.OSEnv()))
+	}
 	message, tagged := tagSendMessage(message, sendTagInputs{
-		senderID:   senderID,
+		senderID:   tagSender,
 		senderTool: sendSenderTool(senderID, instances),
 		targetID:   inst.ID,
 		targetTool: inst.Tool,

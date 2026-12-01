@@ -8,6 +8,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/health"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/triggers"
 )
 
 // sendTagInputs is everything tagSendMessage decides on. Kept a plain value
@@ -65,6 +66,47 @@ func sendTagsEnabled() bool {
 // sendSenderID is the calling session's id, "" outside an agent-deck session.
 func sendSenderID() string {
 	return strings.TrimSpace(os.Getenv("AGENTDECK_INSTANCE_ID"))
+}
+
+// scriptedSendSender names a send made outside any session for its envelope:
+// the sending session of a forwarded remote send, else the source's id (a
+// systemd unit, a cron job, a launchd job, an explicit --source or
+// $AGENTDECK_SOURCE). "" for a person: at a local shell, over ssh, or in a
+// chat a bridge relays (channel:<name>); their send stays an untagged prompt.
+func scriptedSendSender(src triggers.Source) string {
+	switch src.Kind {
+	case triggers.KindCLI, triggers.KindSSH, triggers.KindChannel:
+		return ""
+	case triggers.KindSession:
+		return src.Name
+	}
+	return src.ID()
+}
+
+// remoteSendSourceArgs adds the caller's source to a `session send` run on a
+// remote, so the remote tags it like a local scripted send: the remote sees
+// only an ssh caller. A send with its own --source, --no-tag or --draft, and
+// a person's send (cli, ssh, a chat channel), are left as they are.
+func remoteSendSourceArgs(args []string, src triggers.Source) []string {
+	if len(args) < 2 || args[0] != "session" || args[1] != "send" {
+		return args
+	}
+	for _, arg := range args[2:] {
+		if arg == "--" {
+			break
+		}
+		name := strings.TrimLeft(arg, "-")
+		if name != arg {
+			name, _, _ = strings.Cut(name, "=")
+			if name == "source" || name == "no-tag" || name == "draft" {
+				return args
+			}
+		}
+	}
+	if scriptedSendSender(src) == "" {
+		return args
+	}
+	return append([]string{"session", "send", "--source", src.ID()}, args[2:]...)
 }
 
 // sendSenderTool is the tool of the calling session as the target's registry
