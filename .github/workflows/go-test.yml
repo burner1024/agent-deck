@@ -72,20 +72,8 @@ permissions:
   contents: read
 
 jobs:
-  comms-matrix:
-    # Advisory for the first week; promote only after clean real-PR runs.
-    # advisory: true keeps a failing rig leg from turning the whole Go tests
-    # run red; the leg reports a warning in its summary instead.
-    # Off the PR critical path (post-tag CI queue): on a PR the four rig
-    # legs run only when the rig itself changes (changes.outputs.comms);
-    # every Go push to main still runs them, and comms-matrix.yml runs
-    # nightly on its own schedule.
-    name: Comms matrix advisory
-    needs: changes
-    if: needs.changes.outputs.comms == 'true' && !inputs.shards_only
-    uses: ./.github/workflows/comms-matrix.yml
-    with:
-      advisory: true
+  # No comms-matrix job in the fork: 90654c36 removed comms-matrix.yml with the
+  # scheduled workflows, and a call to a missing workflow fails the whole run.
 
   # Docs-only PRs still need the required check to REPORT, but running the
   # full race suite for a README tweak is waste. Decide once here; the shards,
