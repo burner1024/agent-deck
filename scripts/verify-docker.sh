@@ -1,44 +1,47 @@
 #!/usr/bin/env bash
 #
 # verify-docker.sh: reproduce the CI Go checks locally, inside Docker.
+# Lint is not run here: GitHub's golangci-lint workflow lints every push.
 #
 # Stages (default: all, in this order):
 #   gofmt  gofmt -l over the tree must be empty
 #   build  go build ./...
 #   vet    go vet ./...
-#   lint   golangci-lint run --timeout=5m, official golangci/golangci-lint image,
-#          the repo's .golangci.yml (same as the golangci-lint workflow)
 #   test   gotestsum --rerun-fails=2 ... -- -race -timeout 20m, as a non-root
 #          uid with tmux and zoxide installed (same as go-test.yml)
 #
 # Versions are read from the repo, never pinned here:
 #   Go         go.mod toolchain line, else the go line (image golang:<ver>-bookworm,
 #              GOTOOLCHAIN=local so the image's Go is the one that runs)
-#   golangci   Makefile GOLANGCI_LINT_VERSION
 #   gotestsum  .github/workflows/go-test.yml
 #
 # Every stage is a throwaway `docker run --rm`: the tree is mounted read-only
 # and copied inside the container, HOME and XDG dirs are fresh temp dirs, and
 # no named volume is used, so the host's agent-deck state is never touched.
+# gofmt, build and vet share one host cache dir across runs (Go build and
+# module caches), VERIFY_DOCKER_CACHE, default
+# ${XDG_CACHE_HOME:-~/.cache}/agent-deck-verify; VERIFY_DOCKER_CACHE=off runs
+# them with empty caches. The test stage runs as another uid and keeps its own.
 #
-# Usage: scripts/verify-docker.sh [--stages gofmt,build,vet,lint,test] [--pkgs '<go package patterns>']
+# Usage: scripts/verify-docker.sh [--stages gofmt,build,vet,test] [--pkgs '<go package patterns>']
 # Output: one 'STAGE <name> OK|FAIL' line per stage, then 'VERIFY_RC=<n>'.
 # Exit: 0 when every stage passed, 1 when any failed, 2 on bad input or no docker.
 #
 # Test hooks: VERIFY_DOCKER_ROOT (tree to verify), DOCKER (docker binary).
 set -uo pipefail
 
-ALL_STAGES="gofmt,build,vet,lint,test"
+ALL_STAGES="gofmt,build,vet,test"
 STAGES=$ALL_STAGES
 PKGS="./..."
 ROOT=${VERIFY_DOCKER_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 DOCKER=${DOCKER:-docker}
+CACHE=${VERIFY_DOCKER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-deck-verify}
 
 die() {
   echo "verify-docker: $*" >&2
   exit 2
 }
-usage() { sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -58,17 +61,21 @@ done
 # Pins, all from the repo.
 GOVER=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$ROOT/go.mod" 2>/dev/null)
 [ -n "$GOVER" ] || GOVER=$(awk '$1 == "go" { print $2; exit }' "$ROOT/go.mod" 2>/dev/null)
-LINTVER=$(sed -nE 's/^GOLANGCI_LINT_VERSION[[:space:]]*:?=[[:space:]]*([^[:space:]]+).*/\1/p' "$ROOT/Makefile" 2>/dev/null | head -1)
 GOTESTSUM=$(grep -oE 'gotest\.tools/gotestsum@v[0-9][0-9.]*' "$ROOT/.github/workflows/go-test.yml" 2>/dev/null | head -1)
 [ -n "$GOVER" ] || die "cannot read the Go version from $ROOT/go.mod (toolchain or go line)"
-[ -n "$LINTVER" ] || die "cannot read GOLANGCI_LINT_VERSION from $ROOT/Makefile"
 [ -n "$GOTESTSUM" ] || die "cannot read the gotestsum version from $ROOT/.github/workflows/go-test.yml"
 
-command -v "$DOCKER" >/dev/null 2>&1 || die "docker not found ('$DOCKER'); install Docker to reproduce CI, or run 'make lint' and 'make test' on the host"
+command -v "$DOCKER" >/dev/null 2>&1 || die "docker not found ('$DOCKER'); install Docker to reproduce CI, or run 'make test' inside a container"
 
 GO_IMAGE="golang:${GOVER}-bookworm"
-LINT_IMAGE="golangci/golangci-lint:${LINTVER}"
-echo "verify-docker: root=$ROOT go=$GOVER golangci=$LINTVER ${GOTESTSUM#gotest.tools/} stages=$STAGES"
+echo "verify-docker: root=$ROOT go=$GOVER ${GOTESTSUM#gotest.tools/} stages=$STAGES cache=$CACHE"
+
+CACHE_ARGS=()
+if [ "$CACHE" != off ]; then
+  case $CACHE in /*) ;; *) die "VERIFY_DOCKER_CACHE must be an absolute path or off: $CACHE" ;; esac
+  mkdir -p "$CACHE" || die "cannot create the cache dir $CACHE"
+  CACHE_ARGS=(-v "$CACHE":/cache -e GOCACHE=/cache/go-build -e GOMODCACHE=/cache/mod)
+fi
 
 # Copy the read-only tree to /work, skipping VCS data and nested worktrees.
 COPY='mkdir -p /work && tar -C /src --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . | tar -C /work -xf -'
@@ -102,7 +109,7 @@ stage() { # stage <name> <image> <script> [extra docker args...]
 }
 
 go_stage() { # go_stage <name> <commands>
-  stage "$1" "$GO_IMAGE" "$FRESH_DIRS; $COPY; cd /work; go version; $2" -e GOTOOLCHAIN=local
+  stage "$1" "$GO_IMAGE" "$FRESH_DIRS; $COPY; cd /work; go version; $2" -e GOTOOLCHAIN=local "${CACHE_ARGS[@]}"
 }
 
 for st in "${SELECTED[@]}"; do
@@ -110,8 +117,6 @@ for st in "${SELECTED[@]}"; do
     gofmt) go_stage gofmt "$SCRIPT_GOFMT" ;;
     build) go_stage build 'go build ./...' ;;
     vet) go_stage vet 'go vet ./...' ;;
-    lint) stage lint "$LINT_IMAGE" "$FRESH_DIRS; $COPY; cd /work; go version; golangci-lint version; golangci-lint run --timeout=5m" \
-      -e "GOTOOLCHAIN=go$GOVER" ;;
     # --init: without a reaping PID 1 (gotestsum ends up as PID 1 after the
     # exec chain) killed tmux servers stay zombies and the testutil cleanup
     # tests see them as alive. CI runners reap through systemd.

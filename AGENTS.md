@@ -18,7 +18,7 @@ The tests start real tmux servers and processes and write agent-deck state. Run
 ```bash
 # Gates, PR body checks and tests. On a host it skips go test and prints the docker run command.
 FULL_TESTS=1 skills/agent-deck/scripts/contributing/self-check.sh pr-body.md
-# CI's Go checks (gofmt, build, vet, golangci-lint, race tests) in throwaway containers.
+# CI's Go checks (gofmt, build, vet, race tests) in throwaway containers. Lint runs on GitHub only.
 make verify-docker
 make verify-docker VERIFY_ARGS="--stages test --pkgs ./internal/session/..."
 ```
@@ -50,9 +50,9 @@ reproduce in a container as [the repro workflow](skills/agent-deck/references/re
 - Build `go build ./...` (or `make build`: runs `make css` first, downloads Tailwind to
   `~/.local/bin`). Then `gofmt -l .` prints nothing (worktree dirs aside) and `go vet ./...`
   passes, as the lefthook pre-commit hook checks. All safe on a host.
-- Lint: `make lint` runs golangci-lint v2.14.0 (CI: same version, `--timeout=5m`) with
-  `.golangci.yml`: standard linters plus gosec and forbidigo, staticcheck limited to `SA*`,
-  gofmt formatter. Safe on a host; the first run downloads the linter via `go run`.
+- Lint runs on GitHub only: the golangci-lint workflow (v2.14.0, `--timeout=5m`, on pushes to
+  `main` and `dev` and pull requests to `main`) with `.golangci.yml`: standard linters plus gosec
+  and forbidigo, staticcheck limited to `SA*`, gofmt formatter. Nothing runs it locally.
 - Tests (`.github/workflows/go-test.yml`, required check `Full test suite (PR gate)`): Ubuntu
   with tmux and zoxide, `AGENTDECK_SKIP_UPDATE_CHECK=1`, `PERF_BUDGET_MULTIPLIER=2.0`, sharded
   by package, plus `scripts/ci-shared-state-proof.sh`. Each shard runs

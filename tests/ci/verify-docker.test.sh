@@ -4,7 +4,7 @@
 # verify-docker.test.sh: tests for scripts/verify-docker.sh without Docker.
 #
 # The script is pointed at a throwaway repo tree (VERIFY_DOCKER_ROOT) whose
-# go.mod, Makefile and go-test.yml carry the pins, and at a fake docker binary
+# go.mod and go-test.yml carry the pins, and at a fake docker binary
 # (DOCKER) that records every invocation and fails on demand. So this checks
 # pin resolution, stage selection, the STAGE/VERIFY_RC report and the shape
 # of each docker run (--rm, no named volumes, read-only source, non-root
@@ -31,7 +31,6 @@ TREE="$SANDBOX/tree"
 mkdir -p "$TREE/.github/workflows"
 write_pins() { # $1: optional toolchain line for go.mod
   printf 'module example.invalid/x\n\ngo 1.25.13\n%s\n' "${1:-}" >"$TREE/go.mod"
-  printf 'GOLANGCI_LINT_VERSION=v2.14.0\nlint:\n\techo lint\n' >"$TREE/Makefile"
   printf '      - run: |\n          go install gotest.tools/gotestsum@v1.13.0\n' >"$TREE/.github/workflows/go-test.yml"
 }
 
@@ -49,7 +48,7 @@ chmod +x "$FAKE"
 OUT="" RC=0
 run() {
   : >"$LOG"
-  OUT=$(VERIFY_DOCKER_ROOT="$TREE" DOCKER="${DOCKER_BIN:-$FAKE}" FAKE_DOCKER_LOG="$LOG" FAKE_FAIL="${FAKE_FAIL:-}" bash "$SCRIPT" "$@" 2>&1)
+  OUT=$(VERIFY_DOCKER_ROOT="$TREE" VERIFY_DOCKER_CACHE="${CACHE_DIR:-$SANDBOX/cache}" DOCKER="${DOCKER_BIN:-$FAKE}" FAKE_DOCKER_LOG="$LOG" FAKE_FAIL="${FAKE_FAIL:-}" bash "$SCRIPT" "$@" 2>&1)
   RC=$?
 }
 has() { printf '%s\n' "$OUT" | grep -qE -- "$1"; }
@@ -66,19 +65,19 @@ has '^STAGE ' && fail "no docker: a stage ran" || pass "no docker: no stage ran"
 # ---- 2. default: every stage, all green
 run
 [ "$RC" = 0 ] && pass "all stages: exit 0" || fail "all stages: exit $RC, want 0"
-for st in gofmt build vet lint test; do
+for st in gofmt build vet test; do
   has "^STAGE $st OK$" && pass "all stages: STAGE $st OK" || fail "all stages: STAGE $st OK missing"
 done
 has '^VERIFY_RC=0$' && pass "all stages: VERIFY_RC=0" || fail "all stages: VERIFY_RC=0 missing"
-[ "$(wc -l <"$LOG" | tr -d ' ')" = 5 ] && pass "all stages: five docker runs" || fail "all stages: $(wc -l <"$LOG") docker runs, want 5"
+[ "$(wc -l <"$LOG" | tr -d ' ')" = 4 ] && pass "all stages: four docker runs" || fail "all stages: $(wc -l <"$LOG") docker runs, want 4"
 
 # Pins come from the repo, not the script.
 logged 'golang:1\.25\.13-bookworm' && pass "go image from go.mod go line" || fail "go image not golang:1.25.13-bookworm"
-logged 'golangci/golangci-lint:v2\.14\.0' && pass "lint image from Makefile" || fail "lint image not golangci/golangci-lint:v2.14.0"
+logged 'golangci' && fail "a lint image ran" || pass "no lint stage: GitHub lints"
 logged 'gotest\.tools/gotestsum@v1\.13\.0' && pass "gotestsum from go-test.yml" || fail "gotestsum@v1.13.0 not installed"
 
 # Every run is throwaway, read-only on the tree, and uses no named volume.
-[ "$(grep -c '^run --rm ' "$LOG")" = 5 ] && pass "every run uses --rm" || fail "a run lacks --rm"
+[ "$(grep -c '^run --rm ' "$LOG")" = 4 ] && pass "every run uses --rm" || fail "a run lacks --rm"
 grep -qE -- "-v $TREE:/src:ro " "$LOG" && pass "tree mounted read-only" || fail "tree not mounted read-only"
 grep -oE -- '-v [^ ]+' "$LOG" | grep -vE -- '-v /' >/dev/null && fail "a named volume is mounted" || pass "no named volumes"
 [ "$(grep -c 'GOTOOLCHAIN=local' "$LOG")" -ge 4 ] && pass "Go stages pin GOTOOLCHAIN=local" || fail "GOTOOLCHAIN=local missing"
@@ -86,7 +85,17 @@ grep 'VERIFY_STAGE=test ' "$LOG" | grep -q 'setpriv --reuid=' && pass "tests run
 grep 'VERIFY_STAGE=test ' "$LOG" | grep -q -- 'VERIFY_PKGS=\./\.\.\. ' && pass "default packages ./..." || fail "default packages not ./..."
 grep 'VERIFY_STAGE=test ' "$LOG" | grep -q -- '--packages="$VERIFY_PKGS"' && pass "gotestsum gets the packages" || fail "gotestsum does not get the packages"
 grep 'VERIFY_STAGE=test ' "$LOG" | grep -q -- '-race -timeout 20m' && pass "test flags mirror go-test.yml" || fail "test flags differ from go-test.yml"
-grep 'VERIFY_STAGE=lint ' "$LOG" | grep -q 'golangci-lint run' && pass "lint runs golangci-lint run" || fail "lint does not run golangci-lint run"
+for st in gofmt build vet; do
+  grep "VERIFY_STAGE=$st " "$LOG" | grep -q -- "-v $SANDBOX/cache:/cache " && pass "$st mounts the cache" || fail "$st does not mount the cache"
+done
+[ -d "$SANDBOX/cache" ] && pass "cache dir created" || fail "cache dir not created"
+grep 'VERIFY_STAGE=test ' "$LOG" | grep -q -- ':/cache ' && fail "test stage mounts the cache" || pass "test stage keeps its own cache"
+
+# ---- 2b. VERIFY_DOCKER_CACHE=off: no cache mount; a relative path is refused
+CACHE_DIR=off run
+grep -q -- ':/cache ' "$LOG" && fail "cache off: a cache is mounted" || pass "cache off: no cache mount"
+CACHE_DIR=rel/cache run --stages build
+[ "$RC" = 2 ] && [ ! -s "$LOG" ] && pass "relative cache: exit 2, nothing ran" || fail "relative cache: exit $RC"
 
 # ---- 3. toolchain line wins over the go line
 write_pins 'toolchain go1.26.9'
@@ -98,24 +107,26 @@ write_pins
 run --stages build
 [ "$(wc -l <"$LOG" | tr -d ' ')" = 1 ] && pass "--stages build: one docker run" || fail "--stages build: $(wc -l <"$LOG") runs"
 has '^STAGE build OK$' && pass "--stages build: STAGE build OK" || fail "--stages build: STAGE build OK missing"
-has '^STAGE (gofmt|vet|lint|test) ' && fail "--stages build: another stage ran" || pass "--stages build: only build ran"
+has '^STAGE (gofmt|vet|test) ' && fail "--stages build: another stage ran" || pass "--stages build: only build ran"
 
 run --stages test --pkgs './internal/testutil/... ./internal/git/...'
 grep -q -- 'VERIFY_PKGS=\./internal/testutil/\.\.\. \./internal/git/\.\.\. ' "$LOG" && pass "--pkgs reaches gotestsum" || fail "--pkgs not passed: $(cat "$LOG")"
 
 # ---- 5. one failing stage: reported, others still run, nonzero exit
-FAKE_FAIL=lint run
-[ "$RC" = 1 ] && pass "lint fails: exit 1" || fail "lint fails: exit $RC, want 1"
-has '^STAGE lint FAIL$' && pass "lint fails: STAGE lint FAIL" || fail "lint fails: STAGE lint FAIL missing"
-has '^STAGE test OK$' && pass "lint fails: later stages still run" || fail "lint fails: test stage did not run"
-has '^VERIFY_RC=1$' && pass "lint fails: VERIFY_RC=1" || fail "lint fails: VERIFY_RC=1 missing"
+FAKE_FAIL=vet run
+[ "$RC" = 1 ] && pass "vet fails: exit 1" || fail "vet fails: exit $RC, want 1"
+has '^STAGE vet FAIL$' && pass "vet fails: STAGE vet FAIL" || fail "vet fails: STAGE vet FAIL missing"
+has '^STAGE test OK$' && pass "vet fails: later stages still run" || fail "vet fails: test stage did not run"
+has '^VERIFY_RC=1$' && pass "vet fails: VERIFY_RC=1" || fail "vet fails: VERIFY_RC=1 missing"
 
 # ---- 6. bad input is refused before any docker run
 run --stages build,bogus
 [ "$RC" = 2 ] && [ ! -s "$LOG" ] && pass "unknown stage: exit 2, nothing ran" || fail "unknown stage: exit $RC"
-printf 'lint:\n' >"$TREE/Makefile"
+run --stages lint
+[ "$RC" = 2 ] && [ ! -s "$LOG" ] && pass "lint stage gone: exit 2, nothing ran" || fail "lint stage: exit $RC"
+: >"$TREE/.github/workflows/go-test.yml"
 run
-[ "$RC" = 2 ] && has 'GOLANGCI_LINT_VERSION' && [ ! -s "$LOG" ] && pass "missing pin: exit 2 naming it" || fail "missing pin: exit $RC: $OUT"
+[ "$RC" = 2 ] && has 'gotestsum' && [ ! -s "$LOG" ] && pass "missing pin: exit 2 naming it" || fail "missing pin: exit $RC: $OUT"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2
