@@ -28,9 +28,13 @@ on:
         description: Run only the shards and their gate; skip the comms matrix and native SSH jobs, which PRs don't require.
         type: boolean
         default: false
+  # The fork's dev and fix branches too: nothing of agent-deck builds or
+  # tests on our hosts, so a pushed branch is tested here.
   push:
     branches:
       - main
+      - dev
+      - 'fix/**'
     paths:
       - '**.go'
       - 'go.mod'
