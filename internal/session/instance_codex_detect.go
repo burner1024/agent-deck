@@ -498,6 +498,15 @@ func (i *Instance) collectTmuxPaneProcessTreePIDs(pass *StatusUpdatePass) ([]int
 		return treePIDs, paneErr
 	}
 
+	// procfs: a pane pid the table lacked (started after a pass's snapshot,
+	// or gone) is walked in a fresh table, keeping the pid itself, as the
+	// pgrep walk below does.
+	if root := hostProcRoot; root != "" {
+		if snap, err := readProcSnapshot(root); err == nil {
+			return walkProcSnapshotFrom(panePIDs, snap), errors.Join(paneErr, snap.parseErr)
+		}
+	}
+
 	// Fallback path for environments where ps output is unavailable/unexpected.
 	var (
 		allPIDs  []int
@@ -701,6 +710,9 @@ func collectProcessTreePIDsViaPgrep(ctx context.Context, rootPID int) ([]int, er
 }
 
 func isLikelyCodexProcessPID(pid int) (bool, error) {
+	if root := hostProcRoot; root != "" {
+		return procCodexVerdict(root, pid, nil)
+	}
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	argsOut, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
