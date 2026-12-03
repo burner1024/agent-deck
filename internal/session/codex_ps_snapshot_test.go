@@ -20,6 +20,7 @@ import (
 func psSnapshotFixture(t *testing.T, n int) (dir, calls string) {
 	t.Helper()
 	resetCodexOwnershipCache(t)
+	useProcessTableFromPS(t)
 	dir = t.TempDir()
 	t.Setenv("PS_FIXTURE", dir)
 	var names, table strings.Builder

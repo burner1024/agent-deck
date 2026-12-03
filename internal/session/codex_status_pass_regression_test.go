@@ -17,6 +17,7 @@ import (
 func statusPassFixture(t *testing.T, n int) (string, string) {
 	t.Helper()
 	resetCodexOwnershipCache(t)
+	useProcessTableFromPS(t) // its fake ps answers pid 1 as the only process
 	dir := t.TempDir()
 	t.Setenv("CODEX_HOME", dir)
 	t.Setenv("STATUS_FIXTURE", dir)

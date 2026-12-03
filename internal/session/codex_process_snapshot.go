@@ -44,13 +44,22 @@ type processSnapshot struct {
 	children map[int][]int
 	present  map[int]bool // every pid in children, built once for all walks
 	parseErr error
-	args     map[int]string
-	err      error // ps failed: callers fall back as they do without a pass
+	args     map[int]string   // ps snapshot: argv per pid
+	stats    map[int]procStat // procfs snapshot: argv is read per pid on a verdict cache miss
+	procRoot string           // procfs root the snapshot came from; "" for ps
+	err      error            // ps failed: callers fall back as they do without a pass
 }
 
 // processes returns the pass's process table, read on first use.
 func (p *StatusUpdatePass) processes() *processSnapshot {
 	p.procsOnce.Do(func() {
+		if root := hostProcRoot; root != "" {
+			if snap, err := readProcSnapshot(root); err == nil {
+				p.procs = *snap
+				return
+			}
+			// procfs not listable: read the table from ps, as without procfs.
+		}
 		// -ww: whole argv whatever the output width, as `ps -p <pid> -o args=` reads it.
 		ctx, cancel := context.WithTimeout(context.Background(), psSnapshotTimeout)
 		defer cancel()
@@ -72,6 +81,11 @@ func (p *StatusUpdatePass) processes() *processSnapshot {
 // the snapshot is missing or incomplete.
 func (p *StatusUpdatePass) processTree(rootPIDs []int) ([]int, error) {
 	if p == nil {
+		if root := hostProcRoot; root != "" {
+			if snap, err := readProcSnapshot(root); err == nil {
+				return walkProcessTreeIn(rootPIDs, snap.children, snap.present, snap.parseErr)
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), psSnapshotTimeout)
 		defer cancel()
 		procTable, err := boundedProcessOutput(ctx, "ps", "-eo", "pid=,ppid=")
@@ -88,10 +102,15 @@ func (p *StatusUpdatePass) processTree(rootPIDs []int) ([]int, error) {
 }
 
 // isLikelyCodexProcess reads pid's argv from the pass's snapshot when it
-// holds pid, and asks ps for that pid otherwise.
+// holds pid (procfs: through the verdict cache, keyed by the snapshot's stat),
+// and probes that pid alone otherwise.
 func (p *StatusUpdatePass) isLikelyCodexProcess(pid int) (bool, error) {
 	if p != nil {
-		if args, ok := p.processes().args[pid]; ok {
+		procs := p.processes()
+		if st, ok := procs.stats[pid]; ok {
+			return procCodexVerdict(procs.procRoot, pid, &st)
+		}
+		if args, ok := procs.args[pid]; ok {
 			return isCodexArgs(args), nil
 		}
 	}
