@@ -902,8 +902,13 @@ func TestUpdateStatus_StaleRunningHookBusyFrame(t *testing.T) {
 	saved := claudeBusyQuiet
 	claudeBusyQuiet = time.Nanosecond // the frame's last output is now too old
 	t.Cleanup(func() { claudeBusyQuiet = saved })
-	time.Sleep(400 * time.Millisecond)
-	if status, sub := cliPass(t, inst); status == StatusRunning {
+	// The running->waiting debounce (debounceFlipFromRunning) holds one sample.
+	deadline = time.Now().Add(10 * time.Second)
+	for status == StatusRunning && time.Now().Before(deadline) {
+		time.Sleep(400 * time.Millisecond)
+		status, sub = cliPass(t, inst)
+	}
+	if status == StatusRunning {
 		t.Fatalf("a frozen frame kept the turn running: %q/%q", status, sub)
 	}
 }
