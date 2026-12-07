@@ -72,6 +72,15 @@ func TestBuildBashExportPrefix_ExportsProfile(t *testing.T) {
 	}
 }
 
+// The Claude hook handler spools turn edges only when the pane says it runs
+// Claude (cmd/agent-deck/hook_turn_spool.go).
+func TestBuildBashExportPrefix_ExportsTool(t *testing.T) {
+	inst := NewInstanceWithTool("test", "/tmp/test", "claude")
+	if prefix := inst.buildBashExportPrefix(false); !strings.Contains(prefix, "export AGENTDECK_TOOL=claude;") {
+		t.Errorf("bash export prefix should export AGENTDECK_TOOL=claude, got: %s", prefix)
+	}
+}
+
 // --- Host-side (tool-agnostic) profile injection ---
 //
 // Some respawn-pane branches in Restart() rebuild a bare resume command that
