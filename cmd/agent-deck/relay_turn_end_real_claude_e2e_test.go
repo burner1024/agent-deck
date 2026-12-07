@@ -179,6 +179,41 @@ func newRelayEnv(t *testing.T) *relayEnv {
 	return e
 }
 
+// diagnoseOnFailure logs, when the test fails, what the relay saw: the child's
+// pane, its hook file, the fake model's finals, the sender's inbox and every
+// log and journal under the test root.
+func (e *relayEnv) diagnoseOnFailure(sender, child relaySession, part string) {
+	e.t.Cleanup(func() {
+		if !e.t.Failed() {
+			return
+		}
+		e.t.Logf("pane of %s:\n%s", child.id, e.paneOf(child))
+		if p := e.hookPath(child); p != "" {
+			b, _ := os.ReadFile(p)
+			e.t.Logf("hook file %s: %s", p, b)
+		}
+		e.t.Logf("finals sent for %s: %d", part, e.model.finalsSent(part))
+		peek := exec.Command(e.bin, "-p", relayE2EProfile, "inbox", "peek", sender.id, "--json")
+		peek.Env = e.env
+		out, _ := peek.CombinedOutput()
+		e.t.Logf("sender inbox: %s", out)
+		_ = filepath.WalkDir(e.root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || filepath.Base(filepath.Dir(p)) == "proj" {
+				return nil
+			}
+			n := d.Name()
+			if strings.HasSuffix(n, ".log") || strings.HasSuffix(n, ".jsonl") || strings.Contains(p, "turn") || strings.Contains(p, "inbox") {
+				b, _ := os.ReadFile(p)
+				if len(b) > 16<<10 {
+					b = b[len(b)-16<<10:]
+				}
+				e.t.Logf("%s:\n%s", strings.TrimPrefix(p, e.root), b)
+			}
+			return nil
+		})
+	})
+}
+
 func (e *relayEnv) cliRelay(args ...string) string {
 	return e.cliRelayEnv(nil, args...)
 }
@@ -347,6 +382,7 @@ func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
 	e.model.setCommand(part, fmt.Sprintf("while [ ! -e %s ]; do sleep 1; done; echo gate-done", marker))
 	sender := e.add("sender", "shell", e.project("sender", false))
 	child := e.add("worker", "claude", e.project("child", true))
+	e.diagnoseOnFailure(sender, child, part)
 	e.pass() // baseline
 
 	e.startTurn(sender, child, part)
@@ -384,13 +420,18 @@ func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
 func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {
 	e := newRelayEnv(t)
 	part := "PART-STOP"
-	e.model.setCommand(part, "echo approved-run")
+	// A command that writes: Claude asks before it (a read-only echo it may run unasked).
+	e.model.setCommand(part, "touch approved-run")
 	sender := e.add("sender", "shell", e.project("sender", false))
 	child := e.add("worker", "claude", e.project("child", false)) // Bash asks for permission
+	e.diagnoseOnFailure(sender, child, part)
 	e.pass()
 
 	e.startTurn(sender, child, part)
-	issue2530WaitFor(t, 60*time.Second, "the PermissionRequest hook", func() bool { return e.hookEvent(child) == "PermissionRequest" })
+	issue2530WaitFor(t, 60*time.Second, "the permission prompt's hook", func() bool {
+		ev := e.hookEvent(child)
+		return ev == "PermissionRequest" || ev == "Notification"
+	})
 	var first []map[string]any
 	issue2530WaitFor(t, 30*time.Second, "the mid-turn record", func() bool {
 		e.pass()

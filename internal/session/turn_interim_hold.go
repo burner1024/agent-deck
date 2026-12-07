@@ -44,11 +44,11 @@ func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, to string,
 // no hook), so the pane decided; the pane's busy check and its substate
 // classifier read the same frame differently (the substate's busy cues reach
 // further up the tail than the status line check). The frame GetStatus
-// classified at or after sampledAt reading running keeps the turn running. A
+// classified (sub, read at subAt) at or after sampledAt reading running keeps the turn running. A
 // Stop moves the hook off running, so a finished turn is never held here.
-func claudeTurnStillRunning(claude bool, hookStatus string, st Status, ts *tmux.Session, sampledAt time.Time) bool {
-	if !claude || hookStatus != "running" || ts == nil || (st != StatusWaiting && st != StatusIdle) {
+func claudeTurnStillRunning(claude bool, hookStatus string, st Status, sub tmux.Substate, subAt, sampledAt time.Time) bool {
+	if !claude || hookStatus != "running" || (st != StatusWaiting && st != StatusIdle) {
 		return false
 	}
-	return ts.CachedSubstate() == tmux.SubstateRunning && !ts.CachedSubstateAt().Before(sampledAt)
+	return sub == tmux.SubstateRunning && !subAt.Before(sampledAt)
 }

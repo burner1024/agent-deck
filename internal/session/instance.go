@@ -3020,7 +3020,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	default:
 		i.Status = StatusError
 	}
-	if claudeTurnStillRunning(pass.IsClaudeCompatible(i.Tool), i.hookStatus, i.Status, i.tmuxSession, sampledAt) {
+	if ts := i.tmuxSession; ts != nil && claudeTurnStillRunning(pass.IsClaudeCompatible(i.Tool), i.hookStatus, i.Status, ts.CachedSubstate(), ts.CachedSubstateAt(), sampledAt) {
 		i.Status = StatusRunning
 	}
 	if i.Status == StatusRunning && pass.IsCodexCompatible(i.Tool) {

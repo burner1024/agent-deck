@@ -171,11 +171,3 @@ func SetServerAliveForTest(t testing.TB, alive bool) {
 		serverAliveMu.Unlock()
 	})
 }
-
-// SeedCachedSubstateForTest sets the substate a status pass would have
-// classified from a frame captured at at.
-func SeedCachedSubstateForTest(s *Session, sub Substate, at time.Time) {
-	s.mu.Lock()
-	s.lastSubstate, s.lastSubstateAt = sub, at
-	s.mu.Unlock()
-}
