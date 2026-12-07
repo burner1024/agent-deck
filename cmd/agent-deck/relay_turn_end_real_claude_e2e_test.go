@@ -237,9 +237,13 @@ func (e *relayEnv) project(name string, allowBash bool) string {
 	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o700); err != nil {
 		e.t.Fatal(err)
 	}
+	// Claude Code defaults to auto mode, which decides permission prompts
+	// itself: pin the mode that asks.
+	settings := `{"permissions":{"defaultMode":"default"}}`
 	if allowBash {
-		writeFile(e.t, filepath.Join(dir, ".claude", "settings.json"), `{"permissions":{"allow":["Bash"]}}`, 0o600)
+		settings = `{"permissions":{"defaultMode":"default","allow":["Bash"]}}`
 	}
+	writeFile(e.t, filepath.Join(dir, ".claude", "settings.json"), settings, 0o600)
 	statePath := filepath.Join(e.root, "home", ".claude.json")
 	state := map[string]any{
 		"hasCompletedOnboarding": true, "bypassPermissionsModeAccepted": true,
@@ -262,7 +266,8 @@ func (e *relayEnv) project(name string, allowBash bool) string {
 
 type relaySession struct{ id, tmux string }
 
-func (e *relayEnv) add(title, tool, dir string) relaySession {
+// add registers a session and, when start is set, starts it.
+func (e *relayEnv) add(title, tool, dir string, start bool) relaySession {
 	e.t.Helper()
 	var added struct {
 		ID string `json:"id"`
@@ -270,6 +275,9 @@ func (e *relayEnv) add(title, tool, dir string) relaySession {
 	out := e.cliRelay("add", "-t", title, "-c", tool, "--no-parent", "--json", dir)
 	if err := json.Unmarshal([]byte(out), &added); err != nil || added.ID == "" {
 		e.t.Fatalf("add %s: %v\n%s", title, err, out)
+	}
+	if !start {
+		return relaySession{id: added.ID}
 	}
 	e.cliRelay("session", "start", added.ID, "--json")
 	var shown struct {
@@ -279,6 +287,13 @@ func (e *relayEnv) add(title, tool, dir string) relaySession {
 		e.t.Fatalf("session show %s: %v", title, err)
 	}
 	return relaySession{id: added.ID, tmux: shown.TmuxSession}
+}
+
+// addSender registers the sibling that sends the task. Only a Claude sender's
+// send is tagged and routed the reply; it is never started, so no prompt
+// drains its inbox and the records stay pending for peek.
+func (e *relayEnv) addSender() relaySession {
+	return e.add("sender", "claude", e.project("sender", false), false)
 }
 
 func (e *relayEnv) paneOf(s relaySession) string {
@@ -380,8 +395,8 @@ func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
 	part := "PART-HOLD"
 	marker := filepath.Join(e.root, "release-tool")
 	e.model.setCommand(part, fmt.Sprintf("while [ ! -e %s ]; do sleep 1; done; echo gate-done", marker))
-	sender := e.add("sender", "shell", e.project("sender", false))
-	child := e.add("worker", "claude", e.project("child", true))
+	sender := e.addSender()
+	child := e.add("worker", "claude", e.project("child", true), true)
 	e.diagnoseOnFailure(sender, child, part)
 	e.pass() // baseline
 
@@ -422,8 +437,8 @@ func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {
 	part := "PART-STOP"
 	// A command that writes: Claude asks before it (a read-only echo it may run unasked).
 	e.model.setCommand(part, "touch approved-run")
-	sender := e.add("sender", "shell", e.project("sender", false))
-	child := e.add("worker", "claude", e.project("child", false)) // Bash asks for permission
+	sender := e.addSender()
+	child := e.add("worker", "claude", e.project("child", false), true) // Bash asks for permission
 	e.diagnoseOnFailure(sender, child, part)
 	e.pass()
 
