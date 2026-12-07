@@ -30,13 +30,25 @@ func newTCFixture(t *testing.T) *tcFixture {
 	turnNow = func() time.Time { return f.now }
 	turnPanePID = func(*Instance) (int, error) { return 0, errNoPane }
 	t.Cleanup(func() { turnNow, turnPanePID = prevNow, prevPane })
+	t.Cleanup(func() {
+		if t.Failed() {
+			b, _ := json.MarshalIndent(loadTurnConsumerState("default", f.child.ID), "", " ")
+			t.Logf("consumer state: %s", b)
+			t.Logf("parent inbox: %+v", f.inboxRecords(t))
+		}
+	})
 	return f
 }
 
 func (f *tcFixture) spool(t *testing.T, kind, promptID string, mod func(*TurnSpoolEntry)) {
 	t.Helper()
+	// The transcript's size when the hook runs, as the hook reads it.
+	size := int64(-1)
+	if info, err := os.Stat(f.transcript); err == nil {
+		size = info.Size()
+	}
 	e := TurnSpoolEntry{Kind: kind, Instance: f.child.ID, SessionID: f.child.ClaudeSessionID, PromptID: promptID,
-		Transcript: f.transcript, Size: -1, TSignal: f.now.UnixMilli()}
+		Transcript: f.transcript, Size: size, TSignal: f.now.UnixMilli()}
 	if mod != nil {
 		mod(&e)
 	}

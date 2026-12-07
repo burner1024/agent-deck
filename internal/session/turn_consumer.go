@@ -158,6 +158,10 @@ type turnStopState struct {
 	// N is the turn's continuation number when the Stop came: our own block
 	// is recorded under it, before the feedback record counts the block.
 	N int `json:"n"`
+	// Size is the transcript size when the Stop hook ran (-1 unknown). The
+	// Stop came after a feedback record that starts below it, so that record
+	// does not reject it: entries are applied before the records they follow.
+	Size int64 `json:"size"`
 }
 
 type closedTurn struct {
@@ -427,7 +431,7 @@ func (p *childTurnPass) applyEntry(e TurnSpoolEntry) {
 			commsLog.Debug("turn_stop_unpaired", slog.String("child", p.inst.ID), slog.String("session", e.SessionID))
 			return
 		}
-		t.Stop = &turnStopState{Text: e.Text, HasText: e.HasText, Active: e.StopHookActive, At: at, N: t.Feedback}
+		t.Stop = &turnStopState{Text: e.Text, HasText: e.HasText, Active: e.StopHookActive, At: at, N: t.Feedback, Size: e.Size}
 	case TurnKindStopBlocked:
 		if t := p.turnForEntry(e); t != nil && t.Stop != nil {
 			t.Stop.Blocked = true
@@ -584,7 +588,7 @@ func (p *childTurnPass) seed(path string) {
 	if id == "" {
 		id = "r:" + prompt.UUID
 	}
-	if p.turn(id) != nil {
+	if p.turn(id) != nil || (prompt.PromptID == "" && p.matchPromptEntry(prompt) != "") {
 		p.st.Offset = prompt.Off // a spooled turn: read its records
 		return
 	}
@@ -673,7 +677,7 @@ func (p *childTurnPass) applyRecord(r turnRec) {
 	case "user":
 		if r.isFeedback() {
 			if t := p.turnByRecord(r); t != nil {
-				p.feedback(t)
+				p.feedback(t, r.Off)
 			} else if c := p.closed(r.PromptID); c != nil && r.PromptID != "" {
 				p.reopenFollowUp(*c)
 			}
@@ -739,10 +743,14 @@ func (p *childTurnPass) turnByRecord(r turnRec) *consumerTurn {
 // pending Stop was not the end, unless it was our own block (already
 // recorded for the senders). A turn recorded by a fallback that goes on now
 // gets a follow-up record when it ends again.
-func (p *childTurnPass) feedback(t *consumerTurn) {
+func (p *childTurnPass) feedback(t *consumerTurn, off int64) {
 	t.Feedback++
 	t.EndMarker = false
-	if t.Stop != nil && !t.Stop.Blocked {
+	switch {
+	case t.Stop == nil || t.Stop.Blocked:
+	case t.Stop.Size > off:
+		t.Stop.N = t.Feedback // the continuation's own Stop, spooled before this record was read
+	default:
 		t.Stop = nil // a rejected Stop's text is never the reply
 	}
 	p.st.Cur = t.ID
