@@ -879,8 +879,9 @@ func startLiveFrameInstance(t *testing.T, name, paneText string) *Instance {
 }
 
 // UpdateStatus keeps a turn running when its hook aged past the fast path
-// mid tool call and the pane's frame still reads running, but only while the
-// pane shows output: a frozen frame (Claude killed) is not kept running.
+// mid tool call and the pane's frame, still being drawn, reads running. A
+// frozen frame is never captured again (GetStatus captures on new output), so
+// the frame-liveness rule is covered by TestClaudeTurnStillRunning.
 func TestUpdateStatus_StaleRunningHookBusyFrame(t *testing.T) {
 	testutil.SkipShort(t, "drives a real tmux pane; runs in CI without -short")
 	inst := startLiveFrameInstance(t, "busy", relayBusyFramePane)
@@ -897,18 +898,5 @@ func TestUpdateStatus_StaleRunningHookBusyFrame(t *testing.T) {
 	}
 	if status != StatusRunning {
 		t.Fatalf("live pane = %q/%q, want running", status, sub)
-	}
-
-	saved := claudeBusyQuiet
-	claudeBusyQuiet = time.Nanosecond // the frame's last output is now too old
-	t.Cleanup(func() { claudeBusyQuiet = saved })
-	// The running->waiting debounce (debounceFlipFromRunning) holds one sample.
-	deadline = time.Now().Add(10 * time.Second)
-	for status == StatusRunning && time.Now().Before(deadline) {
-		time.Sleep(400 * time.Millisecond)
-		status, sub = cliPass(t, inst)
-	}
-	if status == StatusRunning {
-		t.Fatalf("a frozen frame kept the turn running: %q/%q", status, sub)
 	}
 }
