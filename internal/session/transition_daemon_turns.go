@@ -229,7 +229,8 @@ func (d *TransitionDaemon) emitClassifiedTurn(profile string, inst *Instance, by
 		// One bus frame per turn, as the noise rule gave before: a repeat
 		// sighting publishes only when the child was seen to run again.
 		seen := TurnJournalEntry{UUID: facts.UUID, TextHash: facts.TextHash, Status: to}
-		repeat := d.lastSelfTurn[inst.ID] == seen
+		last := d.lastSelfTurn[inst.ID]
+		repeat := last.UUID == seen.UUID && last.TextHash == seen.TextHash && last.Status == seen.Status
 		if d.lastSelfTurn == nil {
 			d.lastSelfTurn = map[string]TurnJournalEntry{}
 		}

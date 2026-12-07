@@ -211,6 +211,11 @@ func turnSpoolNames(dir string) []string {
 	return names
 }
 
+// turnSpoolHasEntries reports whether the instance has any spooled entry.
+func turnSpoolHasEntries(instanceID string) bool {
+	return len(turnSpoolNames(turnSpoolInstanceDir(instanceID))) > 0
+}
+
 // ReadTurnSpool returns the instance's entries oldest first. A torn, foreign
 // or malformed file is removed and logged.
 func ReadTurnSpool(instanceID string) []TurnSpoolEntry {

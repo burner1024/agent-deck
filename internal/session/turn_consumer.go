@@ -70,6 +70,18 @@ const (
 // turnNow is the consumer's clock (a seam for tests).
 var turnNow = time.Now
 
+// errNoPane: the instance has no tmux session to read.
+var errNoPane = errors.New("instance has no tmux session")
+
+// turnPanePID returns the pane's root process (a seam for tests).
+var turnPanePID = func(inst *Instance) (int, error) {
+	ts := inst.GetTmuxSession()
+	if ts == nil {
+		return 0, errNoPane
+	}
+	return ts.PanePID()
+}
+
 // turnConsumerState is the per (profile, child) state, persisted after each
 // pass that changed it.
 type turnConsumerState struct {
@@ -197,13 +209,23 @@ func saveTurnConsumerState(profile, childID string, st *turnConsumerState) error
 	return atomicWriteFile(path, data, 0o600)
 }
 
-// turnConsumerOwns reports whether the consumer, not the status paths, makes
-// inst's reply records: a local Claude-compatible child.
-func turnConsumerOwns(inst *Instance) bool {
+// turnConsumerCandidate reports a child the consumer may own: a local
+// Claude-compatible session.
+func turnConsumerCandidate(inst *Instance) bool {
 	return inst != nil && IsClaudeCompatible(inst.Tool) && !strings.EqualFold(strings.TrimSpace(inst.Tool), "pi")
 }
 
-// consumeTurns runs the consumer for every child it owns in profile.
+// turnOwned reports whether the consumer, not the status paths, makes inst's
+// reply records: a Claude child whose hooks have written the turn spool. A
+// child that never did (hooks off, or a hook binary from before the turn
+// spool) keeps the status paths.
+func (d *TransitionDaemon) turnOwned(profile string, inst *Instance) bool {
+	return turnConsumerCandidate(inst) && d.turnHooked[profile][inst.ID]
+}
+
+// consumeTurns runs the consumer for every child it owns in profile, and
+// takes ownership of a child at its first turn spool entry. It runs before
+// the status paths of the pass, so they already skip a child it took.
 func (d *TransitionDaemon) consumeTurns(profile string, byID map[string]*Instance, statuses map[string]string) {
 	if d.turnLocks == nil {
 		d.turnLocks = map[string]*os.File{}
@@ -216,6 +238,13 @@ func (d *TransitionDaemon) consumeTurns(profile string, byID map[string]*Instanc
 		}
 		d.turnLocks[profile] = lock
 	}
+	if d.turnHooked == nil {
+		d.turnHooked = map[string]map[string]bool{}
+	}
+	if d.turnHooked[profile] == nil {
+		d.turnHooked[profile] = map[string]bool{}
+	}
+	hooked := d.turnHooked[profile]
 	now := turnNow()
 	if now.Sub(d.turnPrunedAt) > time.Hour {
 		d.turnPrunedAt = now
@@ -223,10 +252,23 @@ func (d *TransitionDaemon) consumeTurns(profile string, byID map[string]*Instanc
 	}
 	notifyEnabled := GetNotificationsSettings().GetTransitionEventsEnabled()
 	for id, inst := range byID {
-		if !turnConsumerOwns(inst) {
+		if !turnConsumerCandidate(inst) {
+			continue
+		}
+		known, checked := hooked[id]
+		if !checked {
+			known = loadTurnConsumerState(profile, id).Hooked
+			hooked[id] = known
+		}
+		if !known && !turnSpoolHasEntries(id) {
 			continue
 		}
 		d.consumeChildTurns(profile, inst, byID, statuses[id], notifyEnabled && instanceAcceptsTransitionEvents(inst), now)
+	}
+	for id := range hooked {
+		if byID[id] == nil {
+			delete(hooked, id)
+		}
 	}
 }
 
@@ -253,8 +295,15 @@ type childTurnPass struct {
 }
 
 func (d *TransitionDaemon) consumeChildTurns(profile string, inst *Instance, byID map[string]*Instance, status string, emit bool, now time.Time) {
+	if d.turnHooked == nil {
+		d.turnHooked = map[string]map[string]bool{}
+	}
+	if d.turnHooked[profile] == nil {
+		d.turnHooked[profile] = map[string]bool{}
+	}
 	p := &childTurnPass{d: d, profile: profile, inst: inst, byID: byID, status: normalizeStatusString(status), emit: emit, now: now,
 		st: loadTurnConsumerState(profile, inst.ID)}
+	defer func() { d.turnHooked[profile][inst.ID] = p.st.Hooked }()
 	entries := ReadTurnSpool(inst.ID)
 	for _, e := range entries {
 		p.applyEntry(e)
@@ -336,11 +385,7 @@ func (p *childTurnPass) paneClaude(configDir string) (map[int]bool, bool) {
 		return p.pane, p.paneOK
 	}
 	p.paneRead = true
-	ts := p.inst.GetTmuxSession()
-	if ts == nil {
-		return nil, false
-	}
-	pid, err := ts.PanePID()
+	pid, err := turnPanePID(p.inst)
 	if err != nil {
 		if errors.Is(err, tmux.ErrPaneTargetGone) {
 			p.pane, p.paneOK = map[int]bool{}, true
