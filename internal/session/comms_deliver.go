@@ -1031,7 +1031,7 @@ func LedgerPromptContext(id, prompt, nonce string, fromPi bool) (*LedgerDelivery
 				dl.shownKeys = append(dl.shownKeys, e.Record.Key)
 			}
 		}
-		dl.Text = renderContext(fmt.Sprintf("%s %d record(s) from your children (%s; act on each, no need to re-read the child):",
+		dl.Text = renderContext(fmt.Sprintf("%s %d record(s) from your children (%s; act on each; re-read a child only where its record says the text was cut):",
 			comms.WakePrefix, len(take), comms.DataNote), take, len(rest)-len(take), names)
 		return acks, nil
 	})
