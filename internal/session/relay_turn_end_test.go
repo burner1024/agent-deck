@@ -852,23 +852,58 @@ const relayBusyFramePane = "⏺ Bash(make gate)\n" +
 	"────────────────────────────────────────────────────────────────────────\n" +
 	"  ? for shortcuts\n"
 
+// startLiveFrameInstance starts a real tmux pane that renders paneText and
+// then keeps writing output that changes nothing on screen, as a busy Claude's
+// redraws do, past the startup window, with no hook file yet.
+func startLiveFrameInstance(t *testing.T, name, paneText string) *Instance {
+	t.Helper()
+	skipIfNoTmuxBinary(t)
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	panePath := filepath.Join(tmpHome, "pane.txt")
+	if err := os.WriteFile(panePath, []byte(paneText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inst := NewInstanceWithTool("relay-"+name, tmpHome, "claude")
+	// ESC 7 / ESC 8 save and restore the cursor: output, no visible change.
+	cmd := fmt.Sprintf(`sh -c 'cat %q; while :; do sleep 0.3; printf "\0337\0338"; done'`, panePath)
+	if err := inst.tmuxSession.Start(cmd); err != nil {
+		t.Fatalf("tmux start: %v", err)
+	}
+	t.Cleanup(func() { _ = inst.tmuxSession.Kill() })
+	inst.Command = "claude"
+	inst.tmuxSession.Command = "claude"
+	inst.tmuxSession.SetStartupAtForTest(time.Now().Add(-time.Hour))
+	time.Sleep(2 * time.Second) // past UpdateStatus's 1.5s tmux grace window
+	return inst
+}
+
 // UpdateStatus keeps a turn running when its hook aged past the fast path
 // mid tool call and the pane's frame still reads running, but only while the
 // pane shows output: a frozen frame (Claude killed) is not kept running.
 func TestUpdateStatus_StaleRunningHookBusyFrame(t *testing.T) {
 	testutil.SkipShort(t, "drives a real tmux pane; runs in CI without -short")
-	inst, cleanup := startHookLagInstance(t, "relay-busy", relayBusyFramePane)
-	defer cleanup()
+	inst := startLiveFrameInstance(t, "busy", relayBusyFramePane)
 	writeHookFile(t, inst.ID, "running", 180) // a 3-minute tool call sends no hook
 
-	if status, sub := cliPass(t, inst); status != StatusRunning {
+	// The first pass only initialises the status tracker; later passes see
+	// the pane's new output, capture it, and decide.
+	var status Status
+	var sub Substate
+	deadline := time.Now().Add(10 * time.Second)
+	for status != StatusRunning && time.Now().Before(deadline) {
+		status, sub = cliPass(t, inst)
+		time.Sleep(400 * time.Millisecond)
+	}
+	if status != StatusRunning {
 		t.Fatalf("live pane = %q/%q, want running", status, sub)
 	}
 
 	saved := claudeBusyQuiet
-	claudeBusyQuiet = time.Millisecond // the frame's last output is now too old
+	claudeBusyQuiet = time.Nanosecond // the frame's last output is now too old
 	t.Cleanup(func() { claudeBusyQuiet = saved })
-	if status, _ := cliPass(t, inst); status == StatusRunning {
-		t.Fatalf("a frozen frame kept the turn running")
+	time.Sleep(400 * time.Millisecond)
+	if status, sub := cliPass(t, inst); status == StatusRunning {
+		t.Fatalf("a frozen frame kept the turn running: %q/%q", status, sub)
 	}
 }
