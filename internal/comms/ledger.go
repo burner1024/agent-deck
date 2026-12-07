@@ -776,9 +776,7 @@ func (l *Ledger) Import(origin string, exported []Exported) (events.Cursor, erro
 			// A keyless record still needs a stable identity across pulls.
 			r.Key = Key(r.Kind, r.From, r.ID)
 		}
-		if capped := CapText(r.Text, MaxTextBytes); capped != r.Text {
-			r.Text, r.Cut = capped, true
-		}
+		r.Text = CapText(r.Text, MaxTextBytes)
 		r.Summary = CapText(r.Summary, MaxTextBytes)
 		r.Err = CapText(r.Err, MaxTextBytes)
 		if _, _, err := l.Commit(r); err != nil && !errors.Is(err, ErrDuplicate) {

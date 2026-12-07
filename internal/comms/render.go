@@ -73,21 +73,7 @@ func Line(r Record, names Names) string {
 	if body != "" {
 		line += ": " + body
 	}
-	return line + CutNote(r)
-}
-
-// CutNote is the note a line of a cut record ends with, naming the command
-// that prints the sender's whole reply from where the line is read (a pulled
-// record's sender resolves only on its origin), or "" for an uncut record.
-func CutNote(r Record) string {
-	if !r.Cut || r.From == "" {
-		return ""
-	}
-	cmd := "agent-deck session output " + r.From
-	if r.Origin != "" {
-		cmd = "agent-deck remote " + r.Origin + " session output " + r.From
-	}
-	return " [text cut; read it with `" + cmd + "`]"
+	return line
 }
 
 // stripControl drops C0/C1 control characters (keeping whitespace, which

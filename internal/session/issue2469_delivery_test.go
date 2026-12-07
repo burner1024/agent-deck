@@ -148,7 +148,7 @@ func TestIssue2469_DigestDueOnlyForAgedInfo(t *testing.T) {
 	if due, _, _ := DigestDue(parent, window, now.Add(window+time.Minute)); due {
 		t.Fatal("urgent pending: the urgent path wakes, not the digest")
 	}
-	if DigestNudgeMessage(2, 2) != "[INBOX] digest · 2 progress note(s) from 2 child(ren) · the notes are in this turn's context; one marked cut or mid-turn names where the rest is" {
+	if DigestNudgeMessage(2, 2) != "[INBOX] digest · 2 progress note(s) from 2 child(ren) · details are in this turn's context" {
 		t.Fatal("digest message")
 	}
 }

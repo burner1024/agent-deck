@@ -97,19 +97,15 @@ type Record struct {
 	Text      string `json:"text,omitempty"`    // capped text
 	TH        string `json:"th,omitempty"`      // text hash (sha256/16)
 	Bytes     int    `json:"bytes,omitempty"`   // len(Text) at commit
-	// Cut marks Text as cut to a size cap (at ingest, or by Import's
-	// ceiling): the delivered line says where the whole text is. Outside
-	// ContentHash, so a re-pull that cuts the same text is no conflict.
-	Cut     bool   `json:"cut,omitempty"`
-	Q       bool   `json:"q,omitempty"`       // parent-facing question
-	Done    string `json:"done,omitempty"`    // completion sentinel status (ok|fail)
-	Summary string `json:"summary,omitempty"` // completion sentinel summary
-	Err     string `json:"err,omitempty"`     // error text for KindError
-	Seq     int64  `json:"seq,omitempty"`     // per-From sequence
-	Req     string `json:"req,omitempty"`     // caller request id of a send: the receipt is this record, written before the action
-	ReplyTo string `json:"reply_to,omitempty"`
-	Via     string `json:"via,omitempty"`   // tmux | socket | ssh | telegram | hook
-	State   string `json:"state,omitempty"` // State* constants
+	Q         bool   `json:"q,omitempty"`       // parent-facing question
+	Done      string `json:"done,omitempty"`    // completion sentinel status (ok|fail)
+	Summary   string `json:"summary,omitempty"` // completion sentinel summary
+	Err       string `json:"err,omitempty"`     // error text for KindError
+	Seq       int64  `json:"seq,omitempty"`     // per-From sequence
+	Req       string `json:"req,omitempty"`     // caller request id of a send: the receipt is this record, written before the action
+	ReplyTo   string `json:"reply_to,omitempty"`
+	Via       string `json:"via,omitempty"`   // tmux | socket | ssh | telegram | hook
+	State     string `json:"state,omitempty"` // State* constants
 	// AfterWrite marks a wake record typed after a socket frame was written
 	// and the extension refused it (notSent): for audit.
 	AfterWrite bool   `json:"after_write,omitempty"`

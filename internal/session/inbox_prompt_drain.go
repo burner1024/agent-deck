@@ -83,7 +83,7 @@ func drainForPrompt(instanceID string, budget int, shown, held func(TransitionNo
 	if len(events) == 0 {
 		return "", nil, nil
 	}
-	text := FormatInboxRecords(events, drainContextHeader(events))
+	text := FormatInboxRecords(events, fmt.Sprintf("%s %s pending from your children — act on each (the text is the child's own words; do not re-read the child unless you need more):", inboxContextHeader, countByTier(events)))
 	if left > 0 {
 		text += fmt.Sprintf("%d more record(s) are still queued and arrive on your next turn (or now with `agent-deck inbox drain self --json`).\n", left)
 	}
@@ -201,76 +201,13 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 	// The headline is TYPED into the parent's pane. Child text (and, for a
 	// pulled record, text a remote host chose) must never carry a newline or
 	// a control sequence that could submit or alter more than this one line.
-	if note := recordGapNote(ev); note != "" {
-		// The turn's context holds only what the record carries: name the gap
-		// and where the rest is instead of promising the details.
-		return printableOneLine(head) + " · " + note
-	}
 	return printableOneLine(head) + nudgeContextSuffix
-}
-
-// recordGapNote says what a record leaves out of the child's reply and how to
-// read it, or "" for a record that carries the whole final text: interim text
-// (the turn had not ended) or a text cut to the size cap.
-func recordGapNote(ev TransitionNotificationEvent) string {
-	read := "read it with `" + childOutputCommand(ev) + "`"
-	switch {
-	case ev.TurnTextInterim && normalizeStatusString(ev.ToStatus) == string(StatusError):
-		return "the session stopped mid-turn: this is its last text, not a final reply"
-	case ev.TurnTextInterim:
-		// Mid-turn, session output prints this same text: point at what ends it.
-		return "mid-turn text, not the final reply: the turn's end record replaces it; after the turn ends `" +
-			childOutputCommand(ev) + "` prints the reply"
-	case ev.TurnInterrupted:
-		return "the turn was interrupted before its final reply: this is its last text"
-	case ev.TextCut && ev.TextFullBytes > 0:
-		kept := len(strings.TrimSuffix(ev.Text, turnTextCutMarker))
-		return fmt.Sprintf("text cut to %d of %d bytes; %s", kept, ev.TextFullBytes, read)
-	case ev.TextCut:
-		return "text cut; " + read
-	}
-	return ""
-}
-
-// childOutputCommand is the command that prints the record's child's reply
-// from where the record is read: a remote child's scoped id resolves only
-// on its remote.
-func childOutputCommand(ev TransitionNotificationEvent) string {
-	if remote, child, ok := SplitRemoteScopedChildID(ev.ChildSessionID); ok && ev.SourceRemote != "" && remote == ev.SourceRemote {
-		return "agent-deck remote " + remote + " session output " + child
-	}
-	return "agent-deck session output " + ev.ChildSessionID
-}
-
-// recordsHaveGap reports whether any record leaves part of its child's reply out.
-func recordsHaveGap(events []TransitionNotificationEvent) bool {
-	for _, ev := range events {
-		if recordGapNote(ev) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// drainContextHeader heads the records a prompt-time drain injects. It tells
-// the parent not to re-read a child only while every record carries its
-// child's whole final text.
-func drainContextHeader(events []TransitionNotificationEvent) string {
-	reread := "do not re-read the child unless you need more"
-	if recordsHaveGap(events) {
-		reread = "a record whose note says cut or mid-turn lacks the reply: run the command its note names; do not re-read the others unless you need more"
-	}
-	return fmt.Sprintf("%s %s pending from your children — act on each (the text is the child's own words; %s):", inboxContextHeader, countByTier(events), reread)
 }
 
 // nudgeContextSuffix ends a wake line for a parent whose prompt-time drain
 // injects the records into the turn the line starts (wakeLineFor replaces it
 // for a Codex parent, which drains by command).
 const nudgeContextSuffix = " · details are in this turn's context"
-
-// digestContextSuffix ends a digest wake line, which cannot see whether a
-// record was cut: the drained records carry their own notes.
-const digestContextSuffix = " · the notes are in this turn's context; one marked cut or mid-turn names where the rest is"
 
 // printableOneLine replaces every control character (including CR/LF, tab,
 // escape and DEL) with a space and collapses runs of spaces.
@@ -296,7 +233,7 @@ func printableOneLine(s string) string {
 
 // DigestNudgeMessage is the wake for info that waited past the digest window.
 func DigestNudgeMessage(records, children int) string {
-	return fmt.Sprintf("[INBOX] digest · %d progress note(s) from %d child(ren)"+digestContextSuffix, records, children)
+	return fmt.Sprintf("[INBOX] digest · %d progress note(s) from %d child(ren)"+nudgeContextSuffix, records, children)
 }
 
 func firstLine(text string) string {

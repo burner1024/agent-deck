@@ -2924,7 +2924,6 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	}
 
 	// Release lock for potentially slow tmux calls (GetStatus calls CapturePane)
-	sampledAt := time.Now()
 	i.mu.Unlock()
 	status, err := i.tmuxSession.GetStatus()
 	i.mu.Lock()
@@ -3019,10 +3018,6 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		i.applyTerminatedPaneStatusOf(pass, i.tmuxSession)
 	default:
 		i.Status = StatusError
-	}
-	if ts := i.tmuxSession; ts != nil && claudeTurnStillRunning(pass.IsClaudeCompatible(i.Tool), i.hookStatus, i.Status, ts.CachedSubstate(),
-		ts.CachedSubstateAt(), sampledAt, func() time.Time { return paneLastOutput(ts) }) {
-		i.Status = StatusRunning
 	}
 	if i.Status == StatusRunning && pass.IsCodexCompatible(i.Tool) {
 		i.invalidateCodexCompletionOnRunning()

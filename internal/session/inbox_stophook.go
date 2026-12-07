@@ -255,11 +255,6 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 			b.WriteString(indentLines(text, "    "))
 			b.WriteByte('\n')
 		}
-		// The note prints with or without the text, as drainContextHeader
-		// tells the reader it will.
-		if note := recordGapNote(ev); note != "" {
-			b.WriteString("    [" + note + "]\n")
-		}
 	}
 	return b.String()
 }

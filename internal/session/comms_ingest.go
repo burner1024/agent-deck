@@ -335,9 +335,6 @@ func (d *TransitionDaemon) ingestCommsEntry(l *comms.Ledger, profile string, ins
 	rec.Tier = ClassifyTurnTier(facts, string(StatusWaiting), prev)
 	rec.Trigger = facts.Trigger
 	rec.Text = CapTurnText(facts.Text, cfg.GetMaxTextBytes())
-	// The delivery headers say no re-read is needed unless a record says it
-	// was cut: its line says so, and where the rest is (comms.CutNote).
-	rec.Cut = rec.Text != facts.Text
 	rec.TH = facts.TextHash
 	rec.Q = facts.Question
 	if facts.HasDone {

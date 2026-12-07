@@ -298,18 +298,15 @@ func QuotedLine(r Record, names Names) string {
 	r.Origin = plainName(r.Origin, 40)
 	r.ID = plainID(r.ID)
 	names = Names{r.From: plainName(names.of(r.From), 60)}
-	// The cut note is the daemon's, not the child's: outside the quotes.
-	note := CutNote(Record{Cut: r.Cut, From: strings.ReplaceAll(plainName(r.From, 80), " ", "_"), Origin: strings.ReplaceAll(r.Origin, " ", "_")})
-	r.Cut = false
 	line := Line(r, names)
 	anchor := "#" + ShortID(r.ID) + ": "
 	i := strings.Index(line, anchor)
 	if i < 0 {
-		return line + note
+		return line
 	}
 	head, body := line[:i+len(anchor)-2], line[i+len(anchor):]
 	body = strings.NewReplacer("«", "\"", "»", "\"").Replace(body)
-	return head + ": «" + body + "»" + note
+	return head + ": «" + body + "»"
 }
 
 // LineDropsBody reports a record whose Line shows its Done summary in place
@@ -392,7 +389,7 @@ func WakeLine(pending []Exported, names Names, maxBytes int) (string, []Exported
 			urgent++
 		}
 	}
-	head := fmt.Sprintf("%s %d pending (%d urgent; %s; re-read a child only where its record says the text was cut):", WakePrefix, len(pending), urgent, DataNote)
+	head := fmt.Sprintf("%s %d pending (%d urgent; %s; no need to re-read the children):", WakePrefix, len(pending), urgent, DataNote)
 	var b strings.Builder
 	b.WriteString(head)
 	var whole, preview []Exported

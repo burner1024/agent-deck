@@ -198,20 +198,11 @@ func transcriptText(content json.RawMessage) string {
 	return sb.String()
 }
 
-// transcriptTailBytes is TranscriptTailLines' byte bound.
-const transcriptTailBytes = int64(512 * 1024)
-
 // TranscriptTailLines returns up to n trailing non-empty lines of the file,
 // oldest first. It reads at most the trailing 512KB — transcript records are
 // single JSONL lines comfortably under that; a line truncated by the byte cut
 // is discarded rather than half-parsed.
 func TranscriptTailLines(path string, n int) ([]string, error) {
-	return transcriptTailLinesWithin(path, n, transcriptTailBytes)
-}
-
-// transcriptTailLinesWithin is TranscriptTailLines reading at most the
-// trailing maxTailBytes.
-func transcriptTailLinesWithin(path string, n int, maxTailBytes int64) ([]string, error) {
 	f, err := os.Open(path) // #nosec G304 -- callers validate via ValidateTranscriptPath or supply test paths
 	if err != nil {
 		return nil, err
@@ -227,6 +218,7 @@ func transcriptTailLinesWithin(path string, n int, maxTailBytes int64) ([]string
 		return nil, fmt.Errorf("empty file")
 	}
 
+	const maxTailBytes = int64(512 * 1024)
 	offset := int64(0)
 	if size > maxTailBytes {
 		offset = size - maxTailBytes

@@ -41,12 +41,6 @@ type TurnJournalEntry struct {
 	DoneSummary string    `json:"summary,omitempty"`
 	Question    bool      `json:"q,omitempty"`
 	FromID      string    `json:"from_id,omitempty"`
-	// Interim marks a turn journaled before its final text (a record the
-	// turn's end then supersedes).
-	Interim bool `json:"interim,omitempty"`
-	// PromptUUID is the transcript uuid of the prompt that started the turn
-	// (TurnFacts.PromptUUID); a record superseding an interim one must share it.
-	PromptUUID string `json:"prompt_uuid,omitempty"`
 }
 
 // DefaultTurnJournalKeep bounds a child's journal when [inbox] journal_keep

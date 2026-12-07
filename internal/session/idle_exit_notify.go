@@ -114,19 +114,9 @@ func (d *TransitionDaemon) confirmIdleExits(profile string, byID map[string]*Ins
 		if d.savedRowDeliberate(profile, id) {
 			continue // stopped or removed on purpose: not a death
 		}
-		if !notifyEnabled || !instanceAcceptsTransitionEvents(inst) {
-			continue
+		if notifyEnabled && instanceAcceptsTransitionEvents(inst) {
+			d.emitIdleExit(profile, inst, entry.from, to, now)
 		}
-		if d.heldTurn[id] {
-			// It died mid-turn, with its turn held for the final text: that
-			// turn's record (its last text, marked mid-turn, to the parent and
-			// the sender) is the report. An error status is never held.
-			if _, ok := d.emitTurn(profile, inst, byID, string(StatusRunning), to, now, false); !ok {
-				next[id] = entry // a pending flush or a failed commit: the next pass retries
-			}
-			continue
-		}
-		d.emitIdleExit(profile, inst, entry.from, to, now)
 	}
 	d.idleExitPending[profile] = next
 }

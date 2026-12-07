@@ -59,7 +59,6 @@ const issue3131Done = "All review points addressed.\n===AGENTDECK_DONE=== status
 // that prompt started, so the turn is a send from the parent: its urgent
 // record wakes the idle (non-conductor) parent as a reply target.
 func TestIssue3131_LongTurnIsAttributedFromThePromptRecord(t *testing.T) {
-	withoutDeepTurnScan(t)
 	f := newPR5Fixture(t)
 	nonConductorParent(t, f)
 	longTaggedTurn(t, f, f.parent.ID, issue3131Done)
@@ -92,7 +91,6 @@ func TestIssue3131_PromptRecordIsIgnoredWhenItIsNotThisTurns(t *testing.T) {
 		{"no hook file", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withoutDeepTurnScan(t)
 			f := newPR5Fixture(t)
 			nonConductorParent(t, f)
 			longTaggedTurn(t, f, f.parent.ID, issue3131Done)
