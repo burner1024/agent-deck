@@ -175,7 +175,12 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 	event.DoneSummary = capDoneSummary(event.DoneSummary)
 	// Issue #2469: the carried child text has a hard ceiling too, whatever
 	// the producer's configured cap was.
-	event.Text = CapTurnText(event.Text, MaxTurnTextBytes)
+	if capped := CapTurnText(event.Text, MaxTurnTextBytes); capped != event.Text {
+		if !event.TextCut {
+			event.TextCut, event.TextFullBytes = true, len(event.Text)
+		}
+		event.Text = capped
+	}
 	if event.TurnFingerprint == "" {
 		event.TurnFingerprint = TurnFingerprint(event)
 	}
@@ -242,9 +247,13 @@ func sameInboxTurn(ev, event TransitionNotificationEvent) bool {
 	if fp == event.TurnFingerprint {
 		return true
 	}
+	sameChild := ev.ChildSessionID == event.ChildSessionID && ev.SourceRemote == event.SourceRemote
+	if old := strings.TrimSpace(event.SupersedesTurn); old != "" && sameChild && ev.TurnTextInterim &&
+		strings.TrimSpace(ev.TurnUUID) == old {
+		return true // the turn's end replaces its pending mid-turn record
+	}
 	uuid := strings.TrimSpace(event.TurnUUID)
-	return uuid != "" && strings.TrimSpace(ev.TurnUUID) == uuid &&
-		ev.ChildSessionID == event.ChildSessionID && ev.SourceRemote == event.SourceRemote
+	return uuid != "" && strings.TrimSpace(ev.TurnUUID) == uuid && sameChild
 }
 
 // foldIntoOverflowDigest turns event (a turn past the per-child bound) into

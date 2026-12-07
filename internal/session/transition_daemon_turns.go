@@ -81,6 +81,14 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	if classified && facts.Pending {
 		return event, false
 	}
+	// A terminal status read mid-turn (the pane misread while a long tool call
+	// outlived the hook fast path) with interim text is no turn end: the
+	// record waits for the final text or a turn-end hook. Only the poll pass
+	// retries a false; it keeps its key uncommitted.
+	if classified && holdInterimTurn(inst, facts, d.statusSnapshot(inst.ID), to, time.Now()) {
+		commsLog.Debug("turn_interim_held", slog.String("child", inst.ID), slog.String("uuid", facts.UUID))
+		return event, false
+	}
 	var piv piTurnVerdict
 	if pi != nil {
 		piv = *pi
@@ -224,6 +232,16 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		facts.Question = false
 	}
 	prev := LastTurnJournalEntry(inst.ID)
+	// The turn's end after a record built mid-turn: this record supersedes
+	// that one. A sender the wider scan still could not reach is the interim
+	// record's, which named this same open turn's prompt.
+	supersedes := ""
+	if prev != nil && prev.Interim && prev.UUID != "" && prev.UUID != facts.UUID && !facts.FinalTextPending {
+		supersedes = prev.UUID
+		if facts.Trigger == TurnTriggerUnknown && strings.TrimSpace(facts.FromID) == "" && prev.FromID != "" {
+			facts.Trigger, facts.FromID = prev.Trigger, prev.FromID
+		}
+	}
 	classPrev := prev
 	if last, ok := d.lastSelfTurn[inst.ID]; ok && prev == nil {
 		// A conductor reparented after its last (skipped, unjournaled) turn:
@@ -277,6 +295,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		Text:     text,
 		Question: facts.Question,
 		FromID:   facts.FromID,
+		Interim:  facts.FinalTextPending,
 	}
 	if facts.HasDone {
 		entry.DoneStatus = facts.Done.Status
@@ -286,6 +305,10 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	event.Trigger = facts.Trigger
 	event.TurnUUID = facts.UUID
 	event.TurnTextInterim = facts.FinalTextPending
+	event.SupersedesTurn = supersedes
+	if text != facts.Text {
+		event.TextCut, event.TextFullBytes = true, len(facts.Text)
+	}
 	event.TextHash = facts.TextHash
 	event.Text = text
 	event.Question = facts.Question

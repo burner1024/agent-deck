@@ -83,7 +83,7 @@ func drainForPrompt(instanceID string, budget int, shown, held func(TransitionNo
 	if len(events) == 0 {
 		return "", nil, nil
 	}
-	text := FormatInboxRecords(events, fmt.Sprintf("%s %s pending from your children — act on each (the text is the child's own words; do not re-read the child unless you need more):", inboxContextHeader, countByTier(events)))
+	text := FormatInboxRecords(events, drainContextHeader(events))
 	if left > 0 {
 		text += fmt.Sprintf("%d more record(s) are still queued and arrive on your next turn (or now with `agent-deck inbox drain self --json`).\n", left)
 	}
@@ -201,7 +201,49 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 	// The headline is TYPED into the parent's pane. Child text (and, for a
 	// pulled record, text a remote host chose) must never carry a newline or
 	// a control sequence that could submit or alter more than this one line.
+	if note := recordGapNote(ev); note != "" {
+		// The turn's context holds only what the record carries: name the gap
+		// and where the rest is instead of promising the details.
+		return printableOneLine(head) + " · " + note
+	}
 	return printableOneLine(head) + nudgeContextSuffix
+}
+
+// recordGapNote says what a record leaves out of the child's reply and how to
+// read it, or "" for a record that carries the whole final text: interim text
+// (the turn had not ended) or a text cut to the size cap.
+func recordGapNote(ev TransitionNotificationEvent) string {
+	read := "read it with `agent-deck session output " + ev.ChildSessionID + "`"
+	switch {
+	case ev.TurnTextInterim:
+		return "mid-turn text, not the final reply; " + read
+	case ev.TextCut && ev.TextFullBytes > 0:
+		return fmt.Sprintf("text cut to %d of %d bytes; %s", len(ev.Text), ev.TextFullBytes, read)
+	case ev.TextCut:
+		return "text cut; " + read
+	}
+	return ""
+}
+
+// recordsHaveGap reports whether any record leaves part of its child's reply out.
+func recordsHaveGap(events []TransitionNotificationEvent) bool {
+	for _, ev := range events {
+		if recordGapNote(ev) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// drainContextHeader heads the records a prompt-time drain injects. It tells
+// the parent not to re-read a child only while every record carries its
+// child's whole final text.
+func drainContextHeader(events []TransitionNotificationEvent) string {
+	reread := "do not re-read the child unless you need more"
+	if recordsHaveGap(events) {
+		reread = "a record marked cut or mid-turn lacks the reply: read that child with `agent-deck session output <id>`; do not re-read the others unless you need more"
+	}
+	return fmt.Sprintf("%s %s pending from your children — act on each (the text is the child's own words; %s):", inboxContextHeader, countByTier(events), reread)
 }
 
 // nudgeContextSuffix ends a wake line for a parent whose prompt-time drain
