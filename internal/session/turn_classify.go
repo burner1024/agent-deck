@@ -198,13 +198,34 @@ type TurnFacts struct {
 	// LastWrite is the transcript's modification time when it was read (set
 	// by turnFactsCache.Facts): the turn's last sign of activity.
 	LastWrite time.Time
+	// Interrupted means the turn's newest record is Claude Code's interrupt
+	// marker (Esc): the turn ended there, with Text (if any) its last text.
+	Interrupted bool
+	// TailUUID is the uuid of the turn's newest tool record or interrupt
+	// marker, "" when its text is its newest record. It names a turn that
+	// ended with no text.
+	TailUUID string
+}
+
+// turnInterruptPrefix starts the user record Claude Code writes when a turn
+// is interrupted ("[Request interrupted by user]", "... for tool use]").
+const turnInterruptPrefix = "[Request interrupted by user"
+
+// isTurnInterrupt reports Claude Code's interrupt marker record.
+func isTurnInterrupt(rec transcriptTurnRecord) bool {
+	return strings.HasPrefix(strings.TrimSpace(transcriptText(rec.Message.Content)), turnInterruptPrefix)
 }
 
 // Signal is the per-turn identity the notifier dedups and fingerprints on:
 // "turn:<uuid>" when the assistant record is known, else "text:<hash>", else
 // "" (caller falls back to the legacy signal).
+//
+// An interrupted turn is named by its interrupt marker: its text may be the
+// same as a record already made mid-turn, and the interrupt is news.
 func (f TurnFacts) Signal() string {
 	switch {
+	case f.Interrupted && f.TailUUID != "":
+		return "turn:" + f.TailUUID
 	case f.UUID != "":
 		return "turn:" + f.UUID
 	case f.TextHash != "":
@@ -266,10 +287,12 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 	var facts TurnFacts
 	foundAssistant := false
 	var newest time.Time // the newest tool record's time, for a turn with no text yet
+	noted := false
 	noteNewest := func(rec transcriptTurnRecord) {
-		if !newest.IsZero() {
+		if noted {
 			return
 		}
+		noted, facts.TailUUID = true, rec.UUID
 		var ts string
 		if json.Unmarshal(rec.Timestamp, &ts) == nil && ts != "" {
 			newest, _ = time.Parse(time.RFC3339Nano, ts)
@@ -279,8 +302,9 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 	// text yet. It stays Pending (no reply flushed); FinalTextPending and the
 	// prompt fields let Facts hold it, past the flush-race window, like a turn
 	// whose newest text is interim (holdInterimTurn).
+	// An interrupted turn has ended: it is not Pending.
 	openTurn := func() TurnFacts {
-		facts.FinalTextPending, facts.Pending, facts.At = true, true, newest
+		facts.FinalTextPending, facts.Pending, facts.At = true, !facts.Interrupted, newest
 		return facts
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -326,6 +350,12 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 				facts.Compaction = true
 				return facts
 			}
+			if !foundAssistant && !facts.FinalTextPending && !facts.Interrupted && isTurnInterrupt(rec) {
+				// Esc: the turn ends here. Its text, if any, lies further back.
+				facts.Interrupted = true
+				noteNewest(rec)
+				continue
+			}
 			if userRecordIsToolResult(rec.Message.Content) {
 				if !foundAssistant {
 					noteNewest(rec)
@@ -333,13 +363,13 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 				}
 				continue
 			}
-			inTurn := foundAssistant || facts.FinalTextPending
+			inTurn := foundAssistant || facts.FinalTextPending || facts.Interrupted
 			if inTurn && (rec.IsCompact || (rec.IsMeta && followsToolResult(lines[:i]))) {
 				// A compaction summary or a Skill expansion inside the turn,
 				// not its prompt: the prompt lies further back.
 				continue
 			}
-			if !foundAssistant && !facts.FinalTextPending {
+			if !inTurn {
 				// The reply to this prompt has not flushed yet.
 				facts.Pending = true
 				return facts
@@ -347,8 +377,12 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 			facts.Trigger, facts.FromID = classifyTrigger(rec)
 			facts.TypedCommand = transcriptTypedCommand(lines[:i+1])
 			facts.PromptUUID = rec.UUID
-			if !foundAssistant {
+			switch {
+			case foundAssistant:
+			case facts.FinalTextPending:
 				return openTurn()
+			default: // interrupted before any text or tool call
+				facts.At = newest
 			}
 			return facts
 		}
@@ -359,6 +393,8 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 	case facts.FinalTextPending:
 		facts.Trigger = TurnTriggerUnknown
 		return openTurn()
+	case facts.Interrupted:
+		facts.Trigger, facts.At = TurnTriggerUnknown, newest
 	default:
 		facts.Pending = true
 	}
@@ -678,10 +714,15 @@ func (c *turnFactsCache) Facts(path string) (TurnFacts, error) {
 	return entry.facts, entry.err
 }
 
-// promptBeyondTail reports a turn whose reply the tail holds but whose prompt
-// it does not: classifyTranscriptTail ran out of lines after the reply.
+// promptBeyondTail reports a turn whose reply, tool records or interrupt the
+// tail holds but whose prompt it does not: classifyTranscriptTail ran out of
+// lines first. An open turn (tool records, no text yet) counts while Pending:
+// it is held, and its sender must be known by the time it ends.
 func promptBeyondTail(f TurnFacts) bool {
-	return f.Trigger == TurnTriggerUnknown && f.UUID != "" && !f.Pending && !f.Compaction
+	if f.Trigger != TurnTriggerUnknown || f.Compaction {
+		return false
+	}
+	return (f.UUID != "" && !f.Pending) || f.FinalTextPending || f.Interrupted
 }
 
 // deepen re-classifies the turn from wider tail reads until one reaches its
@@ -710,7 +751,7 @@ func (c *turnFactsCache) deepen(path string, entry turnFactsCacheEntry) turnFact
 			break
 		}
 		facts := classifyTranscriptTail(lines)
-		if facts.UUID != entry.facts.UUID {
+		if facts.UUID != entry.facts.UUID || facts.TailUUID != entry.facts.TailUUID {
 			settled = false
 			break // the file moved on between reads; the next poll classifies it again
 		}

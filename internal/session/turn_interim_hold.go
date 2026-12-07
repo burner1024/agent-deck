@@ -6,11 +6,12 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
-// interimHoldMax bounds how long a turn whose newest text is interim waits
-// for its end when no live hook vouches for it (hook-less, or the hook file
-// stopped moving): counted from the turn's last write, past it the record
-// goes out marked interim, so a turn whose end never shows is still reported.
-const interimHoldMax = 30 * time.Minute
+// interimHoldQuiet bounds every hold: a turn held mid-turn with no sign of
+// life (a record, a transcript write, a hook event, pane output) for this
+// long is released and reported, marked mid-turn. A live Claude redraws its
+// busy frame every second, so the bound only ends a turn whose process is
+// gone or hung (killed, crashed, a lost Stop or SessionEnd hook).
+var interimHoldQuiet = 5 * time.Minute
 
 // interimHookSlack absorbs the hook file's second-resolution timestamps
 // against the transcript record's millisecond ones.
@@ -21,36 +22,50 @@ const interimHookSlack = time.Second
 // after the prompt is a tool call or result (FinalTextPending): the turn has
 // not written its final text. A status read off the pane mid-turn (a long tool
 // call outlives the hook fast path) is no turn end. What ends the hold:
-//   - a hook event dated after that text which is not "running" (Stop, a
-//     permission prompt, an exit);
-//   - a dialog on the pane (sub is the interactive menu): it waits on a person,
-//     hooks or not;
-//   - an error status;
-//   - with no running hook, interimHoldMax since the transcript's last write,
-//     or at once when the record carries no time.
+//   - a hook event dated after that text which is not "running" (a permission
+//     prompt, an exit); a Stop once the transcript has been quiet for the
+//     flush-race window after it (the Stop can outrun the final text's flush);
+//   - an interrupt (Esc) in the transcript, a dialog on the pane, an error
+//     status;
+//   - interimHoldQuiet with no sign of life; a turn with no record time is
+//     held only while a running hook vouches for it.
 //
-// A running hook holds with no bound: every turn end (Stop, an exit, a dialog)
-// moves the hook or the pane, and an interrupt ends the transcript in a user
-// record, which is not FinalTextPending.
-func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, sub Substate, to string, now time.Time) bool {
-	if inst == nil || !facts.FinalTextPending || !IsClaudeCompatible(inst.Tool) ||
+// paneActive (when the pane last had output) is read only when the records
+// and the hook are older than the bound.
+func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, sub Substate, paneActive func() time.Time, to string, now time.Time) bool {
+	if inst == nil || !facts.FinalTextPending || facts.Interrupted || !IsClaudeCompatible(inst.Tool) ||
 		normalizeStatusString(to) == string(StatusError) || sub == tmux.SubstateInteractiveMenu {
 		return false
 	}
 	if hookAfterText(hs, facts) {
+		if hs.Event == "Stop" {
+			return now.Sub(latestOf(facts.LastWrite, hs.UpdatedAt)) < turnFlushRaceWindow
+		}
 		return false
 	}
-	if hs != nil && hs.Status == "running" {
-		return true
-	}
-	if facts.At.IsZero() {
+	running := hs != nil && hs.Status == "running"
+	if facts.At.IsZero() && !running {
 		return false // no record time to bound the hold by, and no live hook
 	}
-	last := facts.At
-	if facts.LastWrite.After(last) {
-		last = facts.LastWrite
+	last := latestOf(facts.At, facts.LastWrite)
+	if running {
+		last = latestOf(last, hs.UpdatedAt)
 	}
-	return now.Sub(last) < interimHoldMax
+	if now.Sub(last) < interimHoldQuiet {
+		return true
+	}
+	return now.Sub(paneActive()) < interimHoldQuiet
+}
+
+// latestOf returns the latest of ts (zero when all are zero).
+func latestOf(ts ...time.Time) time.Time {
+	var last time.Time
+	for _, t := range ts {
+		if t.After(last) {
+			last = t
+		}
+	}
+	return last
 }
 
 // hookAfterText reports a non-running hook event received at or after the
@@ -61,10 +76,13 @@ func hookAfterText(hs *HookStatus, facts TurnFacts) bool {
 }
 
 // interimTurnEnded reports that a turn whose newest text is interim has in
-// fact ended: the Stop (or an exit) came after that text, so the text is the
-// last the turn wrote, not a mid-turn excerpt.
+// fact ended: an interrupt, or the Stop (or an exit) came after that text and
+// the hold waited out the flush race, so the text is the last the turn wrote.
 func interimTurnEnded(hs *HookStatus, facts TurnFacts) bool {
-	return facts.FinalTextPending && hookAfterText(hs, facts) && (hs.Event == "Stop" || hs.Status == "dead")
+	if !facts.FinalTextPending {
+		return false
+	}
+	return facts.Interrupted || (hookAfterText(hs, facts) && (hs.Event == "Stop" || hs.Status == "dead"))
 }
 
 // claudeTurnStillRunning reports whether a Claude pane read as waiting or idle
@@ -75,9 +93,31 @@ func interimTurnEnded(hs *HookStatus, facts TurnFacts) bool {
 // further up the tail than the status line check). The frame GetStatus
 // classified (sub, read at subAt) at or after sampledAt reading running keeps the turn running. A
 // Stop moves the hook off running, so a finished turn is never held here.
-func claudeTurnStillRunning(claude bool, hookStatus string, st Status, sub tmux.Substate, subAt, sampledAt time.Time) bool {
-	if !claude || hookStatus != "running" || (st != StatusWaiting && st != StatusIdle) {
+//
+// The frame must also be live: a busy Claude redraws its spinner and timer
+// every second, so pane output older than claudeBusyQuiet means a frozen frame
+// (the process was killed and its last screen stayed up) and the turn is not
+// kept running. paneActive is read only when the rest holds.
+func claudeTurnStillRunning(claude bool, hookStatus string, st Status, sub tmux.Substate, subAt, sampledAt time.Time, paneActive func() time.Time) bool {
+	if !claude || hookStatus != "running" || (st != StatusWaiting && st != StatusIdle) ||
+		sub != tmux.SubstateRunning || subAt.Before(sampledAt) {
 		return false
 	}
-	return sub == tmux.SubstateRunning && !subAt.Before(sampledAt)
+	active := paneActive()
+	return !active.IsZero() && sampledAt.Sub(active) < claudeBusyQuiet
+}
+
+// claudeBusyQuiet is the longest a busy Claude frame goes without output.
+var claudeBusyQuiet = time.Minute
+
+// paneLastOutput is when the tmux window last had output, zero when unknown.
+func paneLastOutput(ts *tmux.Session) time.Time {
+	if ts == nil {
+		return time.Time{}
+	}
+	at, err := ts.GetWindowActivity()
+	if err != nil || at <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(at, 0)
 }

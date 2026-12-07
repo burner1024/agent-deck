@@ -386,7 +386,7 @@ func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {
 		t.Fatalf("a permission prompt reports the open turn, marked mid-turn: %v", first)
 	}
 	peek := e.cliRelay("inbox", "peek", sender.id)
-	if !strings.Contains(peek, "mid-turn text, not the final reply; read it with `agent-deck session output "+child.id+"`") {
+	if !strings.Contains(peek, "mid-turn text, not the final reply: the turn's end record replaces it; after the turn ends `agent-deck session output "+child.id+"` prints the reply") {
 		t.Fatalf("the mid-turn record does not say where the reply is:\n%s", peek)
 	}
 

@@ -100,6 +100,9 @@ type TransitionDaemon struct {
 	// (issue #2481). Those turns are not journaled, so this is what tells a
 	// re-observation of the same turn from a new one.
 	lastSelfTurn map[string]TurnJournalEntry
+	// heldTurn marks a child whose last emitTurn held its turn for the final
+	// text (holdInterimTurn); confirmIdleExits reports its death as that turn.
+	heldTurn map[string]bool
 
 	// codexTurns is the per-(profile, child) memory of observed Codex runs
 	// that makes every real Codex turn end yield exactly one record
@@ -1037,6 +1040,11 @@ func (d *TransitionDaemon) seedTurnBaseline(profile string, byID map[string]*Ins
 		if _, known := seen[id]; known {
 			continue
 		}
+		if facts, ok := instanceTurnFacts(inst); ok && facts.FinalTextPending && !facts.Interrupted {
+			// A turn open across the restart (held for its final text): seeding
+			// its key would drop the record its end or its hold bound makes.
+			continue
+		}
 		signal := d.turnSignal(inst)
 		if lastTo, lastHash, ok := d.notifier.lastNotifiedTurn(id); ok && (lastTo != to || lastHash != signal) &&
 			!(lastTo == to && d.codexRunRecordCovers(inst, to)) {
@@ -1200,6 +1208,11 @@ func (d *TransitionDaemon) recordTerminalTurns(
 	for id := range seen {
 		if _, ok := statuses[id]; !ok {
 			delete(seen, id)
+		}
+	}
+	for id := range d.heldTurn {
+		if _, ok := statuses[id]; !ok {
+			delete(d.heldTurn, id)
 		}
 	}
 }

@@ -59,10 +59,11 @@ const maxPendingTurnsPerChild = 64
 type inboxCommitOutcome int
 
 const (
-	inboxCommitAdded     inboxCommitOutcome = iota // a new record was queued
-	inboxCommitReplaced                            // a pending copy of the same turn was replaced (a retry)
-	inboxCommitDigested                            // the turn was folded into the child's overflow digest
-	inboxCommitUnchanged                           // a replay was already counted in the digest
+	inboxCommitAdded      inboxCommitOutcome = iota // a new record was queued
+	inboxCommitReplaced                             // a pending copy of the same turn was replaced (a retry)
+	inboxCommitDigested                             // the turn was folded into the child's overflow digest
+	inboxCommitUnchanged                            // a replay was already counted in the digest
+	inboxCommitSuperseded                           // the turn's end replaced its pending mid-turn record
 )
 
 // capDoneSummary truncates an over-long completion summary to maxDoneSummaryBytes,
@@ -201,7 +202,7 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 	inboxWriteMu.Lock()
 	defer inboxWriteMu.Unlock()
 
-	pendingForChild, retry, digest, err := pendingTurnsForChildLocked(path, event)
+	pendingForChild, retry, superseded, digest, err := pendingTurnsForChildLocked(path, event)
 	if err != nil {
 		return event, inboxCommitAdded, err
 	}
@@ -216,6 +217,8 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 		outcome = inboxCommitDigested
 	case retry:
 		outcome = inboxCommitReplaced
+	case superseded:
+		outcome = inboxCommitSuperseded
 	case pendingForChild >= maxPendingTurnsPerChild:
 		event = foldIntoOverflowDigest(event, digest)
 		outcome = inboxCommitDigested
@@ -248,12 +251,19 @@ func sameInboxTurn(ev, event TransitionNotificationEvent) bool {
 		return true
 	}
 	sameChild := ev.ChildSessionID == event.ChildSessionID && ev.SourceRemote == event.SourceRemote
-	if old := strings.TrimSpace(event.SupersedesTurn); old != "" && sameChild && ev.TurnTextInterim &&
-		strings.TrimSpace(ev.TurnUUID) == old {
-		return true // the turn's end replaces its pending mid-turn record
-	}
 	uuid := strings.TrimSpace(event.TurnUUID)
-	return uuid != "" && strings.TrimSpace(ev.TurnUUID) == uuid && sameChild
+	return (uuid != "" && strings.TrimSpace(ev.TurnUUID) == uuid && sameChild) || supersedesInboxTurn(ev, event)
+}
+
+// supersedesInboxTurn reports whether event is newer text of the turn whose
+// earlier text the pending record ev carries (emitTurnInner sets
+// SupersedesTurn only within one prompt): the newer record replaces it. The
+// pending record need not read mid-turn: a Stop can outrun the final text's
+// flush, so the text recorded as final may have had more after it.
+func supersedesInboxTurn(ev, event TransitionNotificationEvent) bool {
+	old := strings.TrimSpace(event.SupersedesTurn)
+	return old != "" && old != strings.TrimSpace(event.TurnUUID) && strings.TrimSpace(ev.TurnUUID) == old &&
+		ev.ChildSessionID == event.ChildSessionID && ev.SourceRemote == event.SourceRemote
 }
 
 // foldIntoOverflowDigest turns event (a turn past the per-child bound) into
@@ -301,13 +311,13 @@ func digestHoldsTurn(digest TransitionNotificationEvent, fp string) bool {
 // whether event is a retry already present in the queue, and returns the
 // child's pending overflow digest (nil when none). Caller holds inboxWriteMu
 // and the cross-process config-file lock.
-func pendingTurnsForChildLocked(path string, event TransitionNotificationEvent) (count int, retry bool, digest *TransitionNotificationEvent, err error) {
+func pendingTurnsForChildLocked(path string, event TransitionNotificationEvent) (count int, retry, superseded bool, digest *TransitionNotificationEvent, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, false, nil, nil
+			return 0, false, false, nil, nil
 		}
-		return 0, false, nil, err
+		return 0, false, false, nil, err
 	}
 	defer f.Close()
 
@@ -326,7 +336,12 @@ func pendingTurnsForChildLocked(path string, event TransitionNotificationEvent) 
 		if fp == "" {
 			fp = TurnFingerprint(ev)
 		}
-		if sameInboxTurn(ev, event) {
+		// A pending copy of this very turn is a retry; a pending record of the
+		// turn's earlier text is superseded (only the first commit of the
+		// newer text finds it, so only that one wakes the sender).
+		if supersedesInboxTurn(ev, event) {
+			superseded = true
+		} else if sameInboxTurn(ev, event) {
 			retry = true
 		}
 		if ev.OverflowTurns > 0 {
@@ -336,9 +351,9 @@ func pendingTurnsForChildLocked(path string, event TransitionNotificationEvent) 
 		seen[fp] = struct{}{}
 		return nil
 	}); err != nil {
-		return 0, false, nil, err
+		return 0, false, false, nil, err
 	}
-	return len(seen), retry, digest, nil
+	return len(seen), retry, superseded, digest, nil
 }
 
 // appendInboxLineLocked marshals one event and atomically installs an old-or-new
@@ -919,10 +934,10 @@ func (n *TransitionNotifier) commitReplyToSender(sender *Instance, event Transit
 			slog.String("sender", sender.ID), slog.String("child", event.ChildSessionID), slog.String("error", err.Error()))
 		return
 	}
-	if outcome == inboxCommitUnchanged || (outcome == inboxCommitReplaced && strings.TrimSpace(event.SupersedesTurn) == "") {
+	if outcome == inboxCommitUnchanged || outcome == inboxCommitReplaced {
 		// The same answer is already pending; do not announce a retry. A
-		// record that replaced a mid-turn one is the answer itself: the
-		// mid-turn record's wake may have been gated or refused.
+		// record that superseded the turn's earlier one is the answer itself
+		// and wakes once: that record's wake may have been gated or refused.
 		return
 	}
 	n.logEvent(event)

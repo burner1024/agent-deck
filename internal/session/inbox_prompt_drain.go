@@ -215,8 +215,14 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 func recordGapNote(ev TransitionNotificationEvent) string {
 	read := "read it with `" + childOutputCommand(ev) + "`"
 	switch {
+	case ev.TurnTextInterim && normalizeStatusString(ev.ToStatus) == string(StatusError):
+		return "the session stopped mid-turn: this is its last text, not a final reply"
 	case ev.TurnTextInterim:
-		return "mid-turn text, not the final reply; " + read
+		// Mid-turn, session output prints this same text: point at what ends it.
+		return "mid-turn text, not the final reply: the turn's end record replaces it; after the turn ends `" +
+			childOutputCommand(ev) + "` prints the reply"
+	case ev.TurnInterrupted:
+		return "the turn was interrupted before its final reply: this is its last text"
 	case ev.TextCut && ev.TextFullBytes > 0:
 		kept := len(strings.TrimSuffix(ev.Text, turnTextCutMarker))
 		return fmt.Sprintf("text cut to %d of %d bytes; %s", kept, ev.TextFullBytes, read)

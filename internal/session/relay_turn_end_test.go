@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/comms"
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -49,6 +51,8 @@ func TestHoldInterimTurn(t *testing.T) {
 	hook := func(status, event string, at time.Time) *HookStatus {
 		return &HookStatus{Status: status, Event: event, UpdatedAt: at}
 	}
+	long := now.Add(-35 * time.Minute)
+	longTurn := TurnFacts{UUID: "x", FinalTextPending: true, At: long, LastWrite: long}
 	menu := tmux.SubstateInteractiveMenu
 	cases := []struct {
 		name  string
@@ -56,30 +60,38 @@ func TestHoldInterimTurn(t *testing.T) {
 		facts TurnFacts
 		hs    *HookStatus
 		sub   Substate
+		pane  time.Time // the pane's last output
 		to    string
 		want  bool
 	}{
-		{"stale running hook mid tool call", claude, interim, hook("running", "PreToolUse", text.Add(10*time.Second)), "", "waiting", true},
-		{"no hook file", claude, interim, nil, "", "waiting", true},
-		{"previous turn's Stop only", claude, interim, hook("waiting", "Stop", text.Add(-time.Minute)), "", "waiting", true},
-		{"Stop after the text", claude, interim, hook("waiting", "Stop", now), "", "waiting", false},
-		{"Stop in the text's second", claude, interim, hook("waiting", "Stop", text.Truncate(time.Second)), "", "waiting", false},
-		{"permission prompt after the text", claude, interim, hook("waiting", "PermissionRequest", text.Add(time.Second)), "", "waiting", false},
-		{"process exited after the text", claude, interim, hook("dead", "SessionEnd", now), "", "waiting", false},
-		{"error status", claude, interim, hook("running", "PreToolUse", text), "", "error", false},
-		{"final text", claude, TurnFacts{UUID: "y", At: text}, hook("running", "PreToolUse", text), "", "waiting", false},
-		{"35-minute tool loop, running hook", claude, TurnFacts{UUID: "x", FinalTextPending: true, At: now.Add(-35 * time.Minute)}, hook("running", "PreToolUse", now.Add(-35*time.Minute)), "", "waiting", true},
-		{"no hook, recent write", claude, TurnFacts{UUID: "x", FinalTextPending: true, At: now.Add(-35 * time.Minute), LastWrite: now.Add(-time.Minute)}, nil, "", "waiting", true},
-		{"no hook, quiet past the bound", claude, TurnFacts{UUID: "x", FinalTextPending: true, At: now.Add(-interimHoldMax), LastWrite: now.Add(-interimHoldMax)}, nil, "", "waiting", false},
-		{"dialog on the pane, no hook", claude, interim, nil, menu, "waiting", false},
-		{"dialog on the pane, running hook", claude, interim, hook("running", "PreToolUse", text), menu, "waiting", false},
-		{"no record time, running hook", claude, TurnFacts{UUID: "x", FinalTextPending: true}, hook("running", "PreToolUse", text), "", "waiting", true},
-		{"no record time, no hook", claude, TurnFacts{UUID: "x", FinalTextPending: true}, nil, "", "waiting", false},
-		{"not a Claude transcript", &Instance{ID: "c", Tool: "codex"}, interim, hook("running", "PreToolUse", text), "", "waiting", false},
+		{"stale running hook mid tool call", claude, interim, hook("running", "PreToolUse", text.Add(10*time.Second)), "", time.Time{}, "waiting", true},
+		{"no hook file", claude, interim, nil, "", time.Time{}, "waiting", true},
+		{"previous turn's Stop only", claude, interim, hook("waiting", "Stop", text.Add(-time.Minute)), "", time.Time{}, "waiting", true},
+		{"Stop after the text, transcript quiet", claude, interim, hook("waiting", "Stop", now.Add(-turnFlushRaceWindow)), "", time.Time{}, "waiting", false},
+		{"Stop inside the flush race", claude, interim, hook("waiting", "Stop", now.Add(-time.Second)), "", time.Time{}, "waiting", true},
+		{"Stop, transcript written since", claude, TurnFacts{UUID: "x", FinalTextPending: true, At: text, LastWrite: now.Add(-time.Second)},
+			hook("waiting", "Stop", now.Add(-time.Minute)), "", time.Time{}, "waiting", true},
+		{"Stop in the text's second", claude, interim, hook("waiting", "Stop", text.Truncate(time.Second)), "", time.Time{}, "waiting", false},
+		{"permission prompt after the text", claude, interim, hook("waiting", "PermissionRequest", text.Add(time.Second)), "", time.Time{}, "waiting", false},
+		{"process exited after the text", claude, interim, hook("dead", "SessionEnd", now), "", time.Time{}, "waiting", false},
+		{"interrupted", claude, TurnFacts{UUID: "x", FinalTextPending: true, Interrupted: true, At: text}, hook("running", "PreToolUse", text), "", now, "waiting", false},
+		{"error status", claude, interim, hook("running", "PreToolUse", text), "", time.Time{}, "error", false},
+		{"final text", claude, TurnFacts{UUID: "y", At: text}, hook("running", "PreToolUse", text), "", time.Time{}, "waiting", false},
+		{"35-minute tool loop, pane live", claude, longTurn, hook("running", "PreToolUse", long), "", now.Add(-time.Second), "waiting", true},
+		{"running hook, all quiet past the bound (Claude killed)", claude, longTurn, hook("running", "PreToolUse", long), "", long, "waiting", false},
+		{"running hook, pane activity unknown", claude, longTurn, hook("running", "PreToolUse", long), "", time.Time{}, "waiting", false},
+		{"no hook, recent write", claude, TurnFacts{UUID: "x", FinalTextPending: true, At: long, LastWrite: now.Add(-time.Minute)}, nil, "", time.Time{}, "waiting", true},
+		{"no hook, quiet past the bound", claude, longTurn, nil, "", time.Time{}, "waiting", false},
+		{"dialog on the pane, no hook", claude, interim, nil, menu, time.Time{}, "waiting", false},
+		{"dialog on the pane, running hook", claude, interim, hook("running", "PreToolUse", text), menu, time.Time{}, "waiting", false},
+		{"no record time, running hook", claude, TurnFacts{UUID: "x", FinalTextPending: true}, hook("running", "PreToolUse", text), "", time.Time{}, "waiting", true},
+		{"no record time, old running hook, pane quiet", claude, TurnFacts{UUID: "x", FinalTextPending: true}, hook("running", "PreToolUse", long), "", long, "waiting", false},
+		{"no record time, no hook", claude, TurnFacts{UUID: "x", FinalTextPending: true}, nil, "", now, "waiting", false},
+		{"not a Claude transcript", &Instance{ID: "c", Tool: "codex"}, interim, hook("running", "PreToolUse", text), "", time.Time{}, "waiting", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := holdInterimTurn(tc.inst, tc.facts, tc.hs, tc.sub, tc.to, now); got != tc.want {
+			if got := holdInterimTurn(tc.inst, tc.facts, tc.hs, tc.sub, func() time.Time { return tc.pane }, tc.to, now); got != tc.want {
 				t.Fatalf("holdInterimTurn = %v, want %v", got, tc.want)
 			}
 		})
@@ -251,7 +263,8 @@ func TestRecordGapNotes(t *testing.T) {
 		ev   TransitionNotificationEvent
 		note string
 	}{
-		{"interim", interim, "mid-turn text, not the final reply; " + read},
+		{"interim", interim, "mid-turn text, not the final reply: the turn's end record replaces it; after the turn ends " +
+			"`agent-deck session output child-1` prints the reply"},
 		{"cut", cut, fmt.Sprintf("text cut to %d of 9000 bytes; %s", len("The layer is pushed"), read)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,10 +288,20 @@ func TestRecordGapNotes(t *testing.T) {
 	}
 
 	// A remote child's id resolves on its remote: the note names that command.
-	remote := interim
+	remote := cut
 	remote.SourceRemote, remote.ChildSessionID = "far", RemoteScopedChildID("far", "child-9")
 	if got := recordGapNote(remote); !strings.HasSuffix(got, "read it with `agent-deck remote far session output child-9`") {
 		t.Fatalf("remote note = %q", got)
+	}
+	died := interim
+	died.ToStatus = "error"
+	if got := recordGapNote(died); got != "the session stopped mid-turn: this is its last text, not a final reply" {
+		t.Fatalf("died note = %q", got)
+	}
+	esc := base
+	esc.TurnInterrupted = true
+	if got := recordGapNote(esc); got != "the turn was interrupted before its final reply: this is its last text" {
+		t.Fatalf("interrupted note = %q", got)
 	}
 	// The note prints where the header says it does, text or not.
 	bare := cut
@@ -311,6 +334,7 @@ func TestRelayTurnEnd_CutTextIsMarked(t *testing.T) {
 
 func TestClaudeTurnStillRunning(t *testing.T) {
 	sampled := time.Now()
+	live := sampled.Add(-time.Second)
 	cases := []struct {
 		name   string
 		claude bool
@@ -318,20 +342,23 @@ func TestClaudeTurnStillRunning(t *testing.T) {
 		st     Status
 		sub    tmux.Substate
 		at     time.Time
+		pane   time.Time // the pane's last output
 		want   bool
 	}{
-		{"stale running hook, frame running", true, "running", StatusWaiting, tmux.SubstateRunning, sampled, true},
-		{"idle read, frame running", true, "running", StatusIdle, tmux.SubstateRunning, sampled.Add(time.Millisecond), true},
-		{"frame from an earlier pass", true, "running", StatusWaiting, tmux.SubstateRunning, sampled.Add(-time.Second), false},
-		{"frame at the prompt", true, "running", StatusWaiting, tmux.SubstateIdleAtEmptyPrompt, sampled, false},
-		{"Stop landed", true, "waiting", StatusWaiting, tmux.SubstateRunning, sampled, false},
-		{"already running", true, "running", StatusRunning, tmux.SubstateRunning, sampled, false},
-		{"error stays error", true, "running", StatusError, tmux.SubstateRunning, sampled, false},
-		{"not Claude", false, "running", StatusWaiting, tmux.SubstateRunning, sampled, false},
+		{"stale running hook, frame running", true, "running", StatusWaiting, tmux.SubstateRunning, sampled, live, true},
+		{"idle read, frame running", true, "running", StatusIdle, tmux.SubstateRunning, sampled.Add(time.Millisecond), live, true},
+		{"frozen frame (Claude killed)", true, "running", StatusWaiting, tmux.SubstateRunning, sampled, sampled.Add(-claudeBusyQuiet), false},
+		{"pane activity unknown", true, "running", StatusWaiting, tmux.SubstateRunning, sampled, time.Time{}, false},
+		{"frame from an earlier pass", true, "running", StatusWaiting, tmux.SubstateRunning, sampled.Add(-time.Second), live, false},
+		{"frame at the prompt", true, "running", StatusWaiting, tmux.SubstateIdleAtEmptyPrompt, sampled, live, false},
+		{"Stop landed", true, "waiting", StatusWaiting, tmux.SubstateRunning, sampled, live, false},
+		{"already running", true, "running", StatusRunning, tmux.SubstateRunning, sampled, live, false},
+		{"error stays error", true, "running", StatusError, tmux.SubstateRunning, sampled, live, false},
+		{"not Claude", false, "running", StatusWaiting, tmux.SubstateRunning, sampled, live, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := claudeTurnStillRunning(tc.claude, tc.hook, tc.st, tc.sub, tc.at, sampled); got != tc.want {
+			if got := claudeTurnStillRunning(tc.claude, tc.hook, tc.st, tc.sub, tc.at, sampled, func() time.Time { return tc.pane }); got != tc.want {
 				t.Fatalf("claudeTurnStillRunning = %v, want %v", got, tc.want)
 			}
 		})
@@ -424,6 +451,7 @@ func TestRelayTurnEnd_StopWithNoFinalTextIsNotMidTurn(t *testing.T) {
 	start := time.Now().Add(-time.Minute).Truncate(time.Second)
 	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\nclean up"),
 		fxAssistantTextAt("uuid-text", "Cleaning up:", start), fxAssistantToolUse("uuid-tool"), fxToolResult("uuid-result"))
+	ageTranscript(t, f.transcript, 30*time.Second) // past the flush race after the Stop
 	writeHookEventForTest(t, f.child.ID, "waiting", "Stop", start.Add(5*time.Second))
 	f.d.recordTerminalTurns("default", f.byID, map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}, nil)
 	got := readSenderRecords(t, sib.ID)
@@ -600,8 +628,247 @@ func TestCommsIngest_CutTextSaysWhereTheRestIs(t *testing.T) {
 	spoolTurn(t, CommsSpoolEntry{Harness: "claude", Event: "Stop", Instance: f.child.ID, Text: long, TranscriptPath: f.transcript, TSignal: at.UnixMilli() + 100})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs := f.ledgerRecords(t)
-	want := " [text cut; read it with `agent-deck session output " + f.child.ID + "`]"
-	if len(recs) != 1 || !strings.HasSuffix(recs[0].Text, want) {
+	if len(recs) != 1 || !recs[0].Cut || strings.Contains(recs[0].Text, "[text cut") {
 		t.Fatalf("ledger records: %+v", recs)
+	}
+	// The note is the daemon's: outside the quotes that mark the child's text.
+	line := comms.QuotedLine(recs[0], comms.Names{})
+	if want := "» [text cut; read it with `agent-deck session output " + f.child.ID + "`]"; !strings.HasSuffix(line, want) {
+		t.Fatalf("delivered line = %q", line)
+	}
+}
+
+// withPaneActivity stubs when the child's pane last had output.
+func withPaneActivity(t *testing.T, at func() time.Time) {
+	t.Helper()
+	saved := turnPaneActivity
+	turnPaneActivity = func(*Instance) time.Time { return at() }
+	t.Cleanup(func() { turnPaneActivity = saved })
+}
+
+// fxToolResultAt is a tool result with a record timestamp, as Claude Code
+// writes them.
+func fxToolResultAt(uuid string, at time.Time) string {
+	rec := map[string]any{
+		"type": "user", "uuid": uuid, "isSidechain": false, "timestamp": at.UTC().Format(time.RFC3339Nano),
+		"message": map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}}},
+	}
+	b, _ := json.Marshal(rec)
+	return string(b)
+}
+
+// The Stop hook can outrun the final text's flush. The turn is held for the
+// flush race after the Stop; final text that lands even later replaces the
+// record made without it instead of reaching the sender as a second reply.
+func TestRelayTurnEnd_StopOutrunsFinalTextFlush(t *testing.T) {
+	f := newPR5Fixture(t)
+	sib := pr5Sibling(f.child.ProjectPath)
+	f.saveRegistry(t, sib)
+	waiting := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\nclean up"),
+		fxAssistantTextAt("uuid-x", "Cleaning up:", start), fxAssistantToolUse("uuid-tool"), fxToolResult("uuid-result"))
+	writeHookEventForTest(t, f.child.ID, "waiting", "Stop", time.Now())
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	if got := readSenderRecords(t, sib.ID); len(got) != 0 {
+		t.Fatalf("a Stop inside the flush race made a reply before the final text could land: %+v", got)
+	}
+
+	// The window passes with no newer text: the turn's last text is reported.
+	ageTranscript(t, f.transcript, 30*time.Second)
+	writeHookEventForTest(t, f.child.ID, "waiting", "Stop", time.Now().Add(-20*time.Second))
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	if got := readSenderRecords(t, sib.ID); len(got) != 1 || got[0].TurnUUID != "uuid-x" || got[0].TurnTextInterim {
+		t.Fatalf("after the flush race: %+v", got)
+	}
+
+	// The final text lands after all: it replaces that record, one reply.
+	f.appendTurn(t, fxAssistantTextAt("uuid-y", "Cleaned up.", time.Now()))
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	got := readSenderRecords(t, sib.ID)
+	if len(got) != 1 || got[0].Text != "Cleaned up." || got[0].SupersedesTurn != "uuid-x" || got[0].TurnTextInterim {
+		t.Fatalf("the late final text must replace the earlier record: %+v", got)
+	}
+	if parent := childRecords(t, f); len(parent) != 1 || parent[0].Text != "Cleaned up." {
+		t.Fatalf("parent copy: %+v", parent)
+	}
+	if f.woken[sib.ID] != 2 {
+		t.Fatalf("the sender is woken for the record and once for its replacement: %v", f.woken)
+	}
+}
+
+// A running hook left behind by a killed Claude (exit to shell, kill -9)
+// holds only while the pane shows life; past the bound with nothing new the
+// turn is reported, marked mid-turn.
+func TestRelayTurnEnd_StaleRunningHookWithClaudeDeadIsReported(t *testing.T) {
+	f := newPR5Fixture(t)
+	sib := pr5Sibling(f.child.ProjectPath)
+	f.saveRegistry(t, sib)
+	paneAt := time.Now()
+	withPaneActivity(t, func() time.Time { return paneAt })
+	waiting := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}
+	start := time.Now().Add(-10 * time.Minute)
+	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\nrun the gate"),
+		fxAssistantTextAt("uuid-x", "Running the gate:", start), fxAssistantToolUse("uuid-tool"))
+	ageTranscript(t, f.transcript, 10*time.Minute)
+	writeHookEventForTest(t, f.child.ID, "running", "PreToolUse", start.Add(time.Second))
+
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	if got := readSenderRecords(t, sib.ID); len(got) != 0 {
+		t.Fatalf("a long tool call with a live pane is held: %+v", got)
+	}
+
+	paneAt = start // the pane froze with the transcript: the process is gone
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	got := readSenderRecords(t, sib.ID)
+	if len(got) != 1 || got[0].TurnUUID != "uuid-x" || !got[0].TurnTextInterim || got[0].Text != "Running the gate:" {
+		t.Fatalf("want the turn reported past the bound, marked mid-turn: %+v", got)
+	}
+}
+
+// A held turn whose pane then dies is reported as that turn, to the parent
+// and the sender, not as an idle exit to the parent alone.
+func TestRelayTurnEnd_HeldTurnThenCrashReportsTheTurn(t *testing.T) {
+	f := newPR5Fixture(t)
+	sib := pr5Sibling(f.child.ProjectPath)
+	f.saveRegistry(t, sib)
+	withPaneActivity(t, time.Now)
+	t.Setenv("AGENTDECK_IDLE_EXIT_GRACE", "0s")
+	f.d.idleExitAlive = func(*Instance) bool { return false }
+	start := time.Now().Add(-time.Minute)
+	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\ndeploy it"),
+		fxAssistantTextAt("uuid-x", "Deploying now:", start), fxAssistantToolUse("uuid-tool"))
+	writeHookEventForTest(t, f.child.ID, "running", "PreToolUse", start.Add(time.Second))
+	waiting := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	if got := readSenderRecords(t, sib.ID); len(got) != 0 {
+		t.Fatalf("setup: the turn is held: %+v", got)
+	}
+
+	errored := map[string]string{f.child.ID: "error", f.parent.ID: "waiting", sib.ID: "idle"}
+	f.d.confirmIdleExits("default", f.byID, waiting, errored, true, time.Now())
+	f.d.confirmIdleExits("default", f.byID, errored, errored, true, time.Now())
+
+	got := readSenderRecords(t, sib.ID)
+	if len(got) != 1 || got[0].TurnUUID != "uuid-x" || got[0].ToStatus != "error" || !got[0].TurnTextInterim {
+		t.Fatalf("the sender gets the dead turn's record: %+v", got)
+	}
+	if note := recordGapNote(got[0]); note != "the session stopped mid-turn: this is its last text, not a final reply" {
+		t.Fatalf("note = %q", note)
+	}
+	parent := childRecords(t, f)
+	if len(parent) != 1 || parent[0].TurnUUID != "uuid-x" || parent[0].ToStatus != "error" {
+		t.Fatalf("the parent gets the turn, not an idle exit: %+v", parent)
+	}
+}
+
+// Esc after a mid-turn record ends the turn: the interrupt replaces that
+// record at the sender, with the turn's last text and no mid-turn mark.
+func TestRelayTurnEnd_EscAfterInterimRecordAnswersSender(t *testing.T) {
+	f := newPR5Fixture(t)
+	sib := pr5Sibling(f.child.ProjectPath)
+	f.saveRegistry(t, sib)
+	start := time.Now().Add(-time.Minute)
+	waiting := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}
+	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\ndeploy it"),
+		fxAssistantTextAt("uuid-x", "Deploying now:", start), fxAssistantToolUse("uuid-tool"))
+	writeHookEventForTest(t, f.child.ID, "waiting", "PermissionRequest", start.Add(time.Second))
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	if got := readSenderRecords(t, sib.ID); len(got) != 1 || !got[0].TurnTextInterim {
+		t.Fatalf("setup: the mid-turn record: %+v", got)
+	}
+
+	f.appendTurn(t, fxToolResult("uuid-result"), fxUser("uuid-esc", "[Request interrupted by user for tool use]", nil))
+	f.d.recordTerminalTurns("default", f.byID, waiting, nil)
+	got := readSenderRecords(t, sib.ID)
+	if len(got) != 1 || got[0].TurnUUID != "uuid-esc" || got[0].SupersedesTurn != "uuid-x" || got[0].TurnTextInterim ||
+		!got[0].TurnInterrupted || got[0].Text != "Deploying now:" || got[0].FromID != sib.ID {
+		t.Fatalf("the interrupt must replace the mid-turn record: %+v", got)
+	}
+}
+
+// A turn that ends with tool calls only, its prompt past the tail window,
+// still answers its sender: the deep scan finds the prompt and the newest
+// tool record names the turn.
+func TestRelayTurnEnd_ToolOnlyTurnPastTailAnswersSender(t *testing.T) {
+	f := newPR5Fixture(t)
+	sib := pr5Sibling(f.child.ProjectPath)
+	f.saveRegistry(t, sib)
+	end := time.Now().Add(-40 * time.Second)
+	f.appendTurn(t, fxHuman("u0", SendEnvelope(sib.ID)+"\nrun the gate"), fxAssistantToolUse("t0"),
+		fxBigToolResult("r-big", 600*1024), fxAssistantToolUse("t1"), fxToolResultAt("r-last", end))
+	ageTranscript(t, f.transcript, 30*time.Second)
+	writeHookEventForTest(t, f.child.ID, "waiting", "Stop", time.Now().Add(-20*time.Second))
+	f.d.recordTerminalTurns("default", f.byID, map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting", sib.ID: "idle"}, nil)
+	got := readSenderRecords(t, sib.ID)
+	if len(got) != 1 || got[0].TurnUUID != "r-last" || got[0].Text != "" || got[0].FromID != sib.ID || got[0].TurnTextInterim {
+		t.Fatalf("want a record for the text-less turn at its sender: %+v", got)
+	}
+}
+
+// A daemon restart mid-hold does not seed the held turn's key: its end is
+// still recorded.
+func TestSeedTurnBaseline_SkipsHeldTurn(t *testing.T) {
+	f := newPR5Fixture(t)
+	f.appendTurn(t, fxHuman("u0", "run the gate"), fxAssistantTextAt("uuid-x", "Running:", time.Now()), fxAssistantToolUse("uuid-tool"))
+	f.d.seedTurnBaseline("default", f.byID, map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting"})
+	if key, seeded := f.d.turnBaseline("default")[f.child.ID]; seeded {
+		t.Fatalf("a held turn was seeded as already notified: %q", key)
+	}
+}
+
+// Only the first commit of a record that supersedes a pending one reports
+// it superseded (and so wakes the sender); a retry of it is a replacement.
+func TestCommitToInbox_SupersedeThenRetry(t *testing.T) {
+	base := TransitionNotificationEvent{ChildSessionID: "child-s", FromStatus: "running", ToStatus: "waiting", Profile: "default"}
+	x := base
+	x.TurnUUID, x.LastOutputHash, x.Text, x.TurnTextInterim = "x", "turn:x", "Step one:", true
+	y := base
+	y.TurnUUID, y.LastOutputHash, y.Text, y.SupersedesTurn = "y", "turn:y", "Done.", "x"
+	for i, step := range []struct {
+		ev   TransitionNotificationEvent
+		want inboxCommitOutcome
+	}{{x, inboxCommitAdded}, {y, inboxCommitSuperseded}, {y, inboxCommitReplaced}} {
+		if _, got, err := commitToInbox("sender-s", step.ev); err != nil || got != step.want {
+			t.Fatalf("commit %d: outcome %v err %v, want %v", i, got, err, step.want)
+		}
+	}
+	if pending := readSenderRecords(t, "sender-s"); len(pending) != 1 || pending[0].TurnUUID != "y" {
+		t.Fatalf("pending: %+v", pending)
+	}
+}
+
+// relayBusyFramePane is a busy Claude frame whose status line carries no
+// spinner glyph or interrupt hint: the pane's status check reads it not busy
+// (the composer prompt shows), while the substate's busy cue (an ellipsis and
+// a token count on one line) reads it running.
+const relayBusyFramePane = "⏺ Bash(make gate)\n" +
+	"  ⎿  Running…\n" +
+	"\n" +
+	"  Composing… (2m 58s · ↓ 4.1k tokens)\n" +
+	"\n" +
+	"────────────────────────────────────────────────────────────────────────\n" +
+	"❯ \n" +
+	"────────────────────────────────────────────────────────────────────────\n" +
+	"  ? for shortcuts\n"
+
+// UpdateStatus keeps a turn running when its hook aged past the fast path
+// mid tool call and the pane's frame still reads running, but only while the
+// pane shows output: a frozen frame (Claude killed) is not kept running.
+func TestUpdateStatus_StaleRunningHookBusyFrame(t *testing.T) {
+	testutil.SkipShort(t, "drives a real tmux pane; runs in CI without -short")
+	inst, cleanup := startHookLagInstance(t, "relay-busy", relayBusyFramePane)
+	defer cleanup()
+	writeHookFile(t, inst.ID, "running", 180) // a 3-minute tool call sends no hook
+
+	if status, sub := cliPass(t, inst); status != StatusRunning {
+		t.Fatalf("live pane = %q/%q, want running", status, sub)
+	}
+
+	saved := claudeBusyQuiet
+	claudeBusyQuiet = time.Millisecond // the frame's last output is now too old
+	t.Cleanup(func() { claudeBusyQuiet = saved })
+	if status, _ := cliPass(t, inst); status == StatusRunning {
+		t.Fatalf("a frozen frame kept the turn running")
 	}
 }
