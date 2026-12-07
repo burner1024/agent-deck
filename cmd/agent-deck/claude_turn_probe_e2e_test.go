@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +40,7 @@ func TestClaudeTurnFactsProbe(t *testing.T) {
 		}
 	}
 	p := newClaudeProbe(t, claude)
+	defer p.report() // the log is the probe's answer, failed wait or not
 
 	// P1 and a plain turn: the hook line records whether the transcript
 	// already named the prompt's marker when UserPromptSubmit ran.
@@ -49,10 +52,13 @@ func TestClaudeTurnFactsProbe(t *testing.T) {
 	// P3: the fake model answers this prompt with an API error.
 	p.prompt("PROBE-ERR fail please")
 	p.waitPane("the API error", func(s string) bool { return strings.Contains(s, "PROBE-ERR rejected") })
-	time.Sleep(5 * time.Second) // any hook the error fires lands well within this
-
-	p.report()
+	// Any hook the error fires lands within this; there is no event to poll
+	// for when the answer is that none fires.
+	time.Sleep(5 * time.Second)
 }
+
+// probeMarkers finds the probe's prompt markers in a request body.
+var probeMarkers = regexp.MustCompile(`PROBE-(P1|BLOCK|ERR|FEEDBACK)`)
 
 type claudeProbe struct {
 	t          *testing.T
@@ -62,6 +68,7 @@ type claudeProbe struct {
 	model      *httptest.Server
 	mu         sync.Mutex
 	requests   int
+	seen       []string // one line per model request: path and the body's PROBE- markers
 }
 
 func newClaudeProbe(t *testing.T, claude string) *claudeProbe {
@@ -190,6 +197,14 @@ func (p *claudeProbe) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, `{"input_tokens":100}`)
 		return
 	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.seen = append(p.seen, fmt.Sprintf("%s %s markers=%q", r.Method, r.URL.Path, probeMarkers.FindAllString(string(body), -1)))
+	p.mu.Unlock()
 	var q struct {
 		Model    string `json:"model"`
 		Messages []struct {
@@ -197,13 +212,17 @@ func (p *claudeProbe) serve(w http.ResponseWriter, r *http.Request) {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+	if err := json.Unmarshal(body, &q); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	// The newest user turn decides: earlier turns stay in the history.
 	last := ""
-	if n := len(q.Messages); n > 0 {
-		last = string(q.Messages[n-1].Content)
+	for i := len(q.Messages) - 1; i >= 0; i-- {
+		if c := string(q.Messages[i].Content); q.Messages[i].Role == "user" && probeMarkers.MatchString(c) {
+			last = c
+			break
+		}
 	}
 	if strings.Contains(last, "PROBE-ERR") {
 		w.Header().Set("Content-Type", "application/json")
@@ -239,6 +258,9 @@ func (p *claudeProbe) serve(w http.ResponseWriter, r *http.Request) {
 func (p *claudeProbe) report() {
 	p.t.Helper()
 	events := p.events()
+	p.mu.Lock()
+	p.t.Logf("model requests:\n%s", strings.Join(p.seen, "\n"))
+	p.mu.Unlock()
 	p.t.Logf("hook events:\n%s", strings.Join(events, "\n"))
 	for _, l := range events {
 		if i := strings.Index(l, `"transcript_path":"`); i >= 0 {
@@ -247,12 +269,15 @@ func (p *claudeProbe) report() {
 			break
 		}
 	}
+	// Errorf, not Fatal: report runs deferred, possibly after a Fatal.
 	if p.transcript == "" {
-		p.t.Fatal("no hook payload named the transcript")
+		p.t.Errorf("no hook payload named the transcript")
+		return
 	}
 	f, err := os.Open(p.transcript)
 	if err != nil {
-		p.t.Fatal(err)
+		p.t.Errorf("open transcript: %v", err)
+		return
 	}
 	defer f.Close()
 	var digest []string
@@ -272,7 +297,7 @@ func (p *claudeProbe) report() {
 		offset += len(line) + 1
 	}
 	if err := sc.Err(); err != nil {
-		p.t.Fatalf("read transcript: %v", err)
+		p.t.Errorf("read transcript: %v", err)
 	}
 	p.t.Logf("transcript %s:\n%s", p.transcript, strings.Join(digest, "\n"))
 }
