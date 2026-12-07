@@ -254,6 +254,9 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if text := strings.TrimSpace(ev.Text); text != "" && text != strings.TrimSpace(ev.DoneSummary) {
 			b.WriteString(indentLines(text, "    "))
 			b.WriteByte('\n')
+			if note := recordGapNote(ev); note != "" {
+				b.WriteString("    [" + note + "]\n")
+			}
 		}
 	}
 	return b.String()

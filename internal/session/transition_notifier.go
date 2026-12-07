@@ -143,6 +143,15 @@ type TransitionNotificationEvent struct {
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
 	// that uuid never withdraws the record.
 	TurnTextInterim bool `json:"turn_text_interim,omitempty"`
+	// TextCut marks Text as shortened (the [inbox] max_text_bytes cap or the
+	// hard ceiling); TextFullBytes is the length of the text it was cut from.
+	// A reader gets the rest from `agent-deck session output <child>`.
+	TextCut       bool `json:"text_cut,omitempty"`
+	TextFullBytes int  `json:"text_full_bytes,omitempty"`
+	// SupersedesTurn names the interim record of the same turn (its TurnUUID)
+	// this record replaces: the turn's end follows a record built mid-turn,
+	// and a still-pending copy of that record is dropped from the inbox.
+	SupersedesTurn string `json:"supersedes_turn,omitempty"`
 
 	// OverflowTurns marks the child's overflow digest record (issue #2481
 	// item 7): once the parent holds maxPendingTurnsPerChild undrained turns

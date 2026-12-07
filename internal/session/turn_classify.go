@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -499,6 +500,23 @@ type turnFactsCacheEntry struct {
 	facts TurnFacts
 	err   error
 	bg    transcriptBackgroundScan
+	// clipped: the tail read stopped at its line or byte bound, so a turn
+	// whose prompt it did not reach may have one further back.
+	clipped bool
+	// deep: Facts already widened the scan for this (size, mtime).
+	deep bool
+}
+
+// turnDeepScanWindows are the wider reads Facts makes, in order, when the
+// turn's prompt lies beyond the tail window: a long tool loop (a large tool
+// result, many progress records) easily passes 512 KB. Without its prompt the
+// turn has no trigger and no sender, so a reply to a send reached nobody.
+var turnDeepScanWindows = []struct {
+	lines int
+	bytes int64
+}{
+	{20000, 4 << 20},
+	{200000, 32 << 20},
 }
 
 var turnFacts = &turnFactsCache{entries: map[string]turnFactsCacheEntry{}}
@@ -526,6 +544,7 @@ func (c *turnFactsCache) load(path string) (turnFactsCacheEntry, error) {
 	} else {
 		entry.facts = classifyTranscriptTail(lines)
 		entry.bg = scanTranscriptBackground(lines)
+		entry.clipped = len(lines) >= turnScanTailLines || entry.size > transcriptTailBytes
 	}
 	c.mu.Lock()
 	if len(c.entries) > 4096 {
@@ -544,6 +563,9 @@ func (c *turnFactsCache) Facts(path string) (TurnFacts, error) {
 	if err != nil {
 		return TurnFacts{}, err
 	}
+	if entry.err == nil && entry.clipped && !entry.deep && promptBeyondTail(entry.facts) {
+		entry = c.deepen(path, entry)
+	}
 	if entry.err == nil && entry.facts.Pending {
 		// A reply that never flushes (interrupted turn, a prompt with no
 		// assistant text) must not park the child: past the flush-race window
@@ -555,6 +577,41 @@ func (c *turnFactsCache) Facts(path string) (TurnFacts, error) {
 		return TurnFacts{Trigger: TurnTriggerUnknown}, nil
 	}
 	return entry.facts, entry.err
+}
+
+// promptBeyondTail reports a turn whose reply the tail holds but whose prompt
+// it does not: classifyTranscriptTail ran out of lines after the reply.
+func promptBeyondTail(f TurnFacts) bool {
+	return f.Trigger == TurnTriggerUnknown && f.UUID != "" && !f.Pending && !f.Compaction
+}
+
+// deepen re-classifies the turn from wider tail reads until one reaches its
+// prompt, and caches the result for this (size, mtime). Only Facts pays for
+// it, once per transcript change; the background-work scan keeps the
+// narrow read.
+func (c *turnFactsCache) deepen(path string, entry turnFactsCacheEntry) turnFactsCacheEntry {
+	entry.deep = true
+	for _, w := range turnDeepScanWindows {
+		lines, err := transcriptTailLinesWithin(path, w.lines, w.bytes)
+		if err != nil {
+			commsLog.Warn("turn_deep_scan_failed", slog.String("path", path), slog.String("error", err.Error()))
+			break
+		}
+		facts := classifyTranscriptTail(lines)
+		if facts.UUID != entry.facts.UUID {
+			break // the file moved on between reads; the next poll classifies it again
+		}
+		entry.facts = facts
+		if !promptBeyondTail(facts) || (len(lines) < w.lines && entry.size <= w.bytes) {
+			break
+		}
+	}
+	c.mu.Lock()
+	if cur, ok := c.entries[path]; ok && cur.size == entry.size && cur.mtime.Equal(entry.mtime) {
+		c.entries[path] = entry
+	}
+	c.mu.Unlock()
+	return entry
 }
 
 // Background returns the background-work scan of the transcript at path
