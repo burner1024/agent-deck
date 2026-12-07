@@ -298,15 +298,18 @@ func QuotedLine(r Record, names Names) string {
 	r.Origin = plainName(r.Origin, 40)
 	r.ID = plainID(r.ID)
 	names = Names{r.From: plainName(names.of(r.From), 60)}
+	// The cut note is the daemon's, not the child's: outside the quotes.
+	note := CutNote(Record{Cut: r.Cut, From: strings.ReplaceAll(plainName(r.From, 80), " ", "_"), Origin: strings.ReplaceAll(r.Origin, " ", "_")})
+	r.Cut = false
 	line := Line(r, names)
 	anchor := "#" + ShortID(r.ID) + ": "
 	i := strings.Index(line, anchor)
 	if i < 0 {
-		return line
+		return line + note
 	}
 	head, body := line[:i+len(anchor)-2], line[i+len(anchor):]
 	body = strings.NewReplacer("«", "\"", "»", "\"").Replace(body)
-	return head + ": «" + body + "»"
+	return head + ": «" + body + "»" + note
 }
 
 // LineDropsBody reports a record whose Line shows its Done summary in place

@@ -143,6 +143,9 @@ type TransitionNotificationEvent struct {
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
 	// that uuid never withdraws the record.
 	TurnTextInterim bool `json:"turn_text_interim,omitempty"`
+	// TurnInterrupted marks a turn interrupted (Esc) before its final reply:
+	// Text, if any, is the last text it wrote.
+	TurnInterrupted bool `json:"turn_interrupted,omitempty"`
 	// TextCut marks Text as shortened (the [inbox] max_text_bytes cap or the
 	// hard ceiling); TextFullBytes is the length of the text it was cut from.
 	// A reader gets the rest from `agent-deck session output <child>`.
