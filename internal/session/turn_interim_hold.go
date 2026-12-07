@@ -26,7 +26,8 @@ const interimHookSlack = time.Second
 //   - a dialog on the pane (sub is the interactive menu): it waits on a person,
 //     hooks or not;
 //   - an error status;
-//   - with no running hook, interimHoldMax since the transcript's last write.
+//   - with no running hook, interimHoldMax since the transcript's last write,
+//     or at once when the record carries no time.
 //
 // A running hook holds with no bound: every turn end (Stop, an exit, a dialog)
 // moves the hook or the pane, and an interrupt ends the transcript in a user
@@ -42,11 +43,14 @@ func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, sub Substa
 	if hs != nil && hs.Status == "running" {
 		return true
 	}
+	if facts.At.IsZero() {
+		return false // no record time to bound the hold by, and no live hook
+	}
 	last := facts.At
 	if facts.LastWrite.After(last) {
 		last = facts.LastWrite
 	}
-	return !last.IsZero() && now.Sub(last) < interimHoldMax
+	return now.Sub(last) < interimHoldMax
 }
 
 // hookAfterText reports a non-running hook event received at or after the
