@@ -81,23 +81,32 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	if classified && facts.Pending {
 		return event, false
 	}
+	// The hook snapshot is read at most once per call, and only when a check
+	// needs it (a pi pass counts its status reads).
+	var hs *HookStatus
+	hsRead := false
+	snapshot := func() *HookStatus {
+		if !hsRead {
+			hs, hsRead = d.statusSnapshot(inst.ID), true
+		}
+		return hs
+	}
 	// A terminal status read mid-turn (the pane misread while a long tool call
 	// outlived the hook fast path) with interim text is no turn end: the
 	// record waits for the final text or a turn-end hook. Only the poll pass
 	// retries a false; it keeps its key uncommitted.
-	hs := d.statusSnapshot(inst.ID)
-	if classified && holdInterimTurn(inst, facts, hs, Substate(event.Substate), to, time.Now()) {
+	if classified && facts.FinalTextPending && holdInterimTurn(inst, facts, snapshot(), Substate(event.Substate), to, time.Now()) {
 		commsLog.Debug("turn_interim_held", slog.String("child", inst.ID), slog.String("uuid", facts.UUID))
 		return event, false
 	}
 	// A turn that stopped with no text after its last tool call: its newest
 	// text is the last it wrote, not a mid-turn excerpt.
-	interim := facts.FinalTextPending && !interimTurnEnded(hs, facts)
+	interim := facts.FinalTextPending && !interimTurnEnded(snapshot(), facts)
 	var piv piTurnVerdict
 	if pi != nil {
 		piv = *pi
 	} else if strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") {
-		piv = piVerdict(inst, d.statusSnapshot(inst.ID), to, time.Now())
+		piv = piVerdict(inst, snapshot(), to, time.Now())
 	}
 	if piv.Awaiting {
 		return event, false // the run's settle has not landed; the next poll retries
