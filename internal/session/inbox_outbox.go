@@ -919,8 +919,10 @@ func (n *TransitionNotifier) commitReplyToSender(sender *Instance, event Transit
 			slog.String("sender", sender.ID), slog.String("child", event.ChildSessionID), slog.String("error", err.Error()))
 		return
 	}
-	if outcome == inboxCommitReplaced || outcome == inboxCommitUnchanged {
-		// The same answer is already pending; do not announce a retry.
+	if outcome == inboxCommitUnchanged || (outcome == inboxCommitReplaced && strings.TrimSpace(event.SupersedesTurn) == "") {
+		// The same answer is already pending; do not announce a retry. A
+		// record that replaced a mid-turn one is the answer itself: the
+		// mid-turn record's wake may have been gated or refused.
 		return
 	}
 	n.logEvent(event)

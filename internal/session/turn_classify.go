@@ -191,6 +191,13 @@ type TurnFacts struct {
 	// At is the assistant record's own timestamp (zero when the record has
 	// none), so a consumer can tell which observed edge the facts belong to.
 	At time.Time
+	// PromptUUID is the transcript uuid of the user record that started the
+	// turn, "" when the scan did not reach it. Two observations of one open
+	// turn share it; a later turn has another.
+	PromptUUID string
+	// LastWrite is the transcript's modification time when it was read (set
+	// by turnFactsCache.Facts): the turn's last sign of activity.
+	LastWrite time.Time
 }
 
 // Signal is the per-turn identity the notifier dedups and fingerprints on:
@@ -258,6 +265,24 @@ func contentHasBlock(content json.RawMessage, blockType string) bool {
 func classifyTranscriptTail(lines []string) TurnFacts {
 	var facts TurnFacts
 	foundAssistant := false
+	var newest time.Time // the newest tool record's time, for a turn with no text yet
+	noteNewest := func(rec transcriptTurnRecord) {
+		if !newest.IsZero() {
+			return
+		}
+		var ts string
+		if json.Unmarshal(rec.Timestamp, &ts) == nil && ts != "" {
+			newest, _ = time.Parse(time.RFC3339Nano, ts)
+		}
+	}
+	// openTurn ends the walk of a turn that has run tool calls but written no
+	// text yet. It stays Pending (no reply flushed); FinalTextPending and the
+	// prompt fields let Facts hold it, past the flush-race window, like a turn
+	// whose newest text is interim (holdInterimTurn).
+	openTurn := func() TurnFacts {
+		facts.FinalTextPending, facts.Pending, facts.At = true, true, newest
+		return facts
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		var rec transcriptTurnRecord
 		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil || rec.IsSidechain {
@@ -270,6 +295,7 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 			}
 			text := strings.TrimSpace(transcriptText(rec.Message.Content))
 			if text == "" {
+				noteNewest(rec)
 				facts.FinalTextPending = true // a tool call after any text found below
 				continue                      // tool_use-only record; keep walking
 			}
@@ -294,34 +320,68 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 		case "user":
 			if rec.IsCompact && !foundAssistant && !facts.FinalTextPending {
 				// The compaction summary, not a prompt: no reply is coming.
-				// Tool records after it mean a turn ran on past a mid-turn
-				// compaction (it may be blocked on a permission prompt), so
-				// that tail is classified as before.
+				// Tool records or a reply after it mean a turn ran on past a
+				// mid-turn compaction (it may be blocked on a permission
+				// prompt): the walk goes on to that turn's prompt (below).
 				facts.Compaction = true
 				return facts
 			}
 			if userRecordIsToolResult(rec.Message.Content) {
 				if !foundAssistant {
+					noteNewest(rec)
 					facts.FinalTextPending = true
 				}
 				continue
 			}
-			if !foundAssistant {
+			inTurn := foundAssistant || facts.FinalTextPending
+			if inTurn && (rec.IsCompact || (rec.IsMeta && followsToolResult(lines[:i]))) {
+				// A compaction summary or a Skill expansion inside the turn,
+				// not its prompt: the prompt lies further back.
+				continue
+			}
+			if !foundAssistant && !facts.FinalTextPending {
 				// The reply to this prompt has not flushed yet.
 				facts.Pending = true
 				return facts
 			}
 			facts.Trigger, facts.FromID = classifyTrigger(rec)
 			facts.TypedCommand = transcriptTypedCommand(lines[:i+1])
+			facts.PromptUUID = rec.UUID
+			if !foundAssistant {
+				return openTurn()
+			}
 			return facts
 		}
 	}
-	if foundAssistant {
+	switch {
+	case foundAssistant:
 		facts.Trigger = TurnTriggerUnknown
-	} else {
+	case facts.FinalTextPending:
+		facts.Trigger = TurnTriggerUnknown
+		return openTurn()
+	default:
 		facts.Pending = true
 	}
 	return facts
+}
+
+// followsToolResult reports whether the newest user or assistant record of
+// lines is a tool result: a meta record right after one is the tool's
+// expansion (a Skill's instructions), not a prompt.
+func followsToolResult(lines []string) bool {
+	for i := len(lines) - 1; i >= 0; i-- {
+		var rec transcriptTurnRecord
+		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil || rec.IsSidechain {
+			continue
+		}
+		switch rec.Type {
+		case "assistant":
+			return false
+		case "user":
+			return userRecordIsToolResult(rec.Message.Content)
+		}
+	}
+	return false
 }
 
 // transcriptTypedCommand finds the command record behind a prompt's meta
@@ -414,13 +474,16 @@ func CapTurnText(text string, max int) string {
 	return capTextBytes(text, clampTurnTextBytes(max))
 }
 
+// turnTextCutMarker ends a text capTextBytes cut.
+const turnTextCutMarker = "…"
+
 // capTextBytes truncates text to at most max bytes on a rune boundary,
 // marking the clip. No defaults or ceilings: callers apply their own.
 func capTextBytes(text string, max int) string {
 	if len(text) <= max {
 		return text
 	}
-	const marker = "…"
+	const marker = turnTextCutMarker
 	keep := max - len(marker)
 	if keep < 0 {
 		keep = 0
@@ -492,6 +555,21 @@ func ClassifyTurnTier(facts TurnFacts, status string, prev *TurnJournalEntry) st
 type turnFactsCache struct {
 	mu      sync.Mutex
 	entries map[string]turnFactsCacheEntry
+	// prompts holds, per transcript, the prompt a deep scan found and the
+	// file size it read up to, so a turn that keeps growing past the tail
+	// window is deep-scanned once, not on every write.
+	prompts map[string]turnPromptAnchor
+}
+
+// turnPromptAnchor is a deep scan's answer for a transcript: the prompt of
+// the turn open at size bytes (Trigger unknown when even the widest read
+// did not reach it).
+type turnPromptAnchor struct {
+	size         int64
+	trigger      string
+	fromID       string
+	promptUUID   string
+	typedCommand bool
 }
 
 type turnFactsCacheEntry struct {
@@ -505,6 +583,8 @@ type turnFactsCacheEntry struct {
 	clipped bool
 	// deep: Facts already widened the scan for this (size, mtime).
 	deep bool
+	// tailStart is a lower bound on the byte offset the tail read covers from.
+	tailStart int64
 }
 
 // turnDeepScanWindows are the wider reads Facts makes, in order, when the
@@ -518,6 +598,9 @@ var turnDeepScanWindows = []struct {
 	{20000, 4 << 20},
 	{200000, 32 << 20},
 }
+
+// turnDeepRead is the deep scan's tail read (a seam for tests that count reads).
+var turnDeepRead = transcriptTailLinesWithin
 
 var turnFacts = &turnFactsCache{entries: map[string]turnFactsCacheEntry{}}
 
@@ -545,6 +628,11 @@ func (c *turnFactsCache) load(path string) (turnFactsCacheEntry, error) {
 		entry.facts = classifyTranscriptTail(lines)
 		entry.bg = scanTranscriptBackground(lines)
 		entry.clipped = len(lines) >= turnScanTailLines || entry.size > transcriptTailBytes
+		covered := int64(0)
+		for _, l := range lines {
+			covered += int64(len(l)) + 1
+		}
+		entry.tailStart = entry.size - covered
 	}
 	c.mu.Lock()
 	if len(c.entries) > 4096 {
@@ -566,6 +654,7 @@ func (c *turnFactsCache) Facts(path string) (TurnFacts, error) {
 	if entry.err == nil && entry.clipped && !entry.deep && promptBeyondTail(entry.facts) {
 		entry = c.deepen(path, entry)
 	}
+	entry.facts.LastWrite = entry.mtime
 	if entry.err == nil && entry.facts.Pending {
 		// A reply that never flushes (interrupted turn, a prompt with no
 		// assistant text) must not park the child: past the flush-race window
@@ -573,6 +662,16 @@ func (c *turnFactsCache) Facts(path string) (TurnFacts, error) {
 		// unknown) rather than pending.
 		if time.Since(entry.mtime) <= turnFlushRaceWindow {
 			return entry.facts, nil
+		}
+		if entry.facts.FinalTextPending {
+			// Tool calls ran since the prompt: the turn is open, not lost.
+			// It has no text and no identity; the hold decides when it ended.
+			open := entry.facts
+			open.Pending, open.LastWrite = false, entry.mtime
+			if open.Trigger == "" {
+				open.Trigger = TurnTriggerUnknown
+			}
+			return open, nil
 		}
 		return TurnFacts{Trigger: TurnTriggerUnknown}, nil
 	}
@@ -591,14 +690,28 @@ func promptBeyondTail(f TurnFacts) bool {
 // narrow read.
 func (c *turnFactsCache) deepen(path string, entry turnFactsCacheEntry) turnFactsCacheEntry {
 	entry.deep = true
+	c.mu.Lock()
+	anchor, anchored := c.prompts[path]
+	c.mu.Unlock()
+	if anchored && entry.size >= anchor.size && entry.tailStart <= anchor.size {
+		// Everything written since the anchored scan lies in this tail, and
+		// the tail holds no prompt: the turn is the one the anchor names.
+		entry.facts.Trigger, entry.facts.FromID = anchor.trigger, anchor.fromID
+		entry.facts.PromptUUID, entry.facts.TypedCommand = anchor.promptUUID, anchor.typedCommand
+		c.storeDeep(path, entry)
+		return entry
+	}
+	settled := true
 	for _, w := range turnDeepScanWindows {
-		lines, err := transcriptTailLinesWithin(path, w.lines, w.bytes)
+		lines, err := turnDeepRead(path, w.lines, w.bytes)
 		if err != nil {
 			commsLog.Warn("turn_deep_scan_failed", slog.String("path", path), slog.String("error", err.Error()))
+			settled = false
 			break
 		}
 		facts := classifyTranscriptTail(lines)
 		if facts.UUID != entry.facts.UUID {
+			settled = false
 			break // the file moved on between reads; the next poll classifies it again
 		}
 		entry.facts = facts
@@ -606,12 +719,26 @@ func (c *turnFactsCache) deepen(path string, entry turnFactsCacheEntry) turnFact
 			break
 		}
 	}
+	if settled {
+		c.mu.Lock()
+		if c.prompts == nil || len(c.prompts) > 4096 {
+			c.prompts = map[string]turnPromptAnchor{}
+		}
+		c.prompts[path] = turnPromptAnchor{size: entry.size, trigger: entry.facts.Trigger, fromID: entry.facts.FromID,
+			promptUUID: entry.facts.PromptUUID, typedCommand: entry.facts.TypedCommand}
+		c.mu.Unlock()
+	}
+	c.storeDeep(path, entry)
+	return entry
+}
+
+// storeDeep caches a widened entry if the file has not changed since it was read.
+func (c *turnFactsCache) storeDeep(path string, entry turnFactsCacheEntry) {
 	c.mu.Lock()
 	if cur, ok := c.entries[path]; ok && cur.size == entry.size && cur.mtime.Equal(entry.mtime) {
 		c.entries[path] = entry
 	}
 	c.mu.Unlock()
-	return entry
 }
 
 // Background returns the background-work scan of the transcript at path

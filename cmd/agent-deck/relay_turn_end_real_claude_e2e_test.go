@@ -15,15 +15,13 @@ import (
 	"time"
 )
 
-// End-to-end tests of the reply relay with the real Claude Code CLI against a
+// End-to-end test of the reply relay with the real Claude Code CLI against a
 // fake model server: a sibling sends a Claude child a task, the child writes
-// interim text, runs a tool call and only then writes its final text. The
-// sender's reply is the turn's end:
-//   - a long tool call (the hook aged past the fast-path window, as a
-//     two-minute command leaves it) makes no reply record mid-turn, and the
-//     end_turn record is the one reply;
-//   - a real mid-turn stop (a permission prompt) reports the open turn marked
-//     mid-turn, and the end_turn record then replaces it while pending.
+// interim text, runs a tool call and only then writes its final text. A real
+// mid-turn stop (a permission prompt) reports the open turn marked mid-turn,
+// and the end_turn record then replaces it while pending. A pane misread
+// mid-turn cannot be forced on a real pane; the daemon-level tests in
+// internal/session (relay_turn_end_test.go) force it through the status input.
 //
 // The Claude binary comes from AGENTDECK_E2E_CLAUDE_BIN (the relay-e2e
 // workflow installs the pinned Claude Code); without it the tests skip.
@@ -75,10 +73,8 @@ func (m *relayModel) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	part, toolResult := "", false
 	for _, msg := range q.Messages {
-		for _, p := range []string{"PART-HOLD", "PART-STOP"} {
-			if strings.Contains(string(msg.Content), p) {
-				part = p
-			}
+		if strings.Contains(string(msg.Content), "PART-STOP") {
+			part = "PART-STOP"
 		}
 	}
 	if n := len(q.Messages); n > 0 && q.Messages[n-1].Role == "user" {
@@ -336,31 +332,6 @@ func (e *relayEnv) replies(sender, child relaySession) []map[string]any {
 	return childRecords(e.t, e.cliRelay("inbox", "peek", sender.id, "--json"), child.id)
 }
 
-// ageHook rewrites the child's hook status file as if its last event were
-// received age ago: what a tool call longer than the hook fast-path window
-// leaves on disk, without waiting that long.
-func (e *relayEnv) ageHook(child relaySession, age time.Duration) {
-	e.t.Helper()
-	path := e.hookPath(child)
-	if path == "" {
-		e.t.Fatalf("no hook status file for %s under %s", child.id, e.root)
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	var st map[string]any
-	if err := json.Unmarshal(b, &st); err != nil {
-		e.t.Fatalf("hook status %s: %v", path, err)
-	}
-	if st["status"] != "running" {
-		e.t.Fatalf("mid tool call the hook says %v, want running: %s", st["status"], b)
-	}
-	st["ts"] = time.Now().Add(-age).Unix()
-	out, _ := json.Marshal(st)
-	writeFile(e.t, path, string(out), 0o600)
-}
-
 // hookPath is the child's hook status file, "" while none was written.
 func (e *relayEnv) hookPath(child relaySession) string {
 	var path string
@@ -388,48 +359,6 @@ func (e *relayEnv) hookEvent(child relaySession) string {
 	}
 	_ = json.Unmarshal(b, &st)
 	return st.Event
-}
-
-func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
-	e := newRelayEnv(t)
-	part := "PART-HOLD"
-	marker := filepath.Join(e.root, "release-tool")
-	e.model.setCommand(part, fmt.Sprintf("while [ ! -e %s ]; do sleep 1; done; echo gate-done", marker))
-	sender := e.addSender()
-	child := e.add("worker", "claude", e.project("child", true), true)
-	e.diagnoseOnFailure(sender, child, part)
-	e.pass() // baseline
-
-	e.startTurn(sender, child, part)
-	issue2530WaitFor(t, 30*time.Second, "the PreToolUse hook of the tool call", func() bool { return e.hookEvent(child) == "PreToolUse" })
-	// The tool call outlives the hook fast path: the pane decides from here.
-	for i := 0; i < 4; i++ {
-		e.ageHook(child, 3*time.Minute)
-		e.pass()
-		if got := e.replies(sender, child); len(got) != 0 {
-			t.Fatalf("pass %d made a reply mid-turn: %v", i, got)
-		}
-		time.Sleep(time.Second)
-	}
-
-	writeFile(t, marker, "", 0o600) // the tool call ends; the model writes the final text
-	var got []map[string]any
-	issue2530WaitFor(t, 90*time.Second, "the end_turn reply", func() bool {
-		e.pass()
-		got = e.replies(sender, child)
-		return len(got) > 0 && e.model.finalsSent(part) == 1
-	})
-	time.Sleep(2 * time.Second)
-	e.pass()
-	got = e.replies(sender, child)
-	if len(got) != 1 {
-		t.Fatalf("want exactly one reply, the end_turn one, got %d: %v", len(got), got)
-	}
-	r := got[0]
-	if recordText(r) != e.model.final(part) || r["turn_text_interim"] == true || r["target_kind"] != "reply" ||
-		r["trigger"] != "send" || r["from_id"] != sender.id {
-		t.Fatalf("reply record: %v", r)
-	}
 }
 
 func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {

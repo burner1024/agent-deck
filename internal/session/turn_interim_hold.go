@@ -7,8 +7,9 @@ import (
 )
 
 // interimHoldMax bounds how long a turn whose newest text is interim waits
-// for its end. Past it the record goes out marked interim, so a turn whose
-// end never shows (a lost Stop hook and no final text) is still reported.
+// for its end when no live hook vouches for it (hook-less, or the hook file
+// stopped moving): counted from the turn's last write, past it the record
+// goes out marked interim, so a turn whose end never shows is still reported.
 const interimHoldMax = 30 * time.Minute
 
 // interimHookSlack absorbs the hook file's second-resolution timestamps
@@ -16,26 +17,50 @@ const interimHoldMax = 30 * time.Minute
 const interimHookSlack = time.Second
 
 // holdInterimTurn reports whether a Claude turn observed at a terminal status
-// is still open and must not be recorded yet. The transcript's newest text
-// precedes a tool call or result (FinalTextPending): the turn has not written
-// its final text. A status read off the pane mid-turn (a long tool call
-// outlives the hook fast path) is no turn end; only a hook event dated after
-// that text which is not "running" (Stop, a permission prompt, an exit) is.
-// An error status is never held.
-func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, to string, now time.Time) bool {
+// is still open and must not be recorded yet. The transcript's newest record
+// after the prompt is a tool call or result (FinalTextPending): the turn has
+// not written its final text. A status read off the pane mid-turn (a long tool
+// call outlives the hook fast path) is no turn end. What ends the hold:
+//   - a hook event dated after that text which is not "running" (Stop, a
+//     permission prompt, an exit);
+//   - a dialog on the pane (sub is the interactive menu): it waits on a person,
+//     hooks or not;
+//   - an error status;
+//   - with no running hook, interimHoldMax since the transcript's last write.
+//
+// A running hook holds with no bound: every turn end (Stop, an exit, a dialog)
+// moves the hook or the pane, and an interrupt ends the transcript in a user
+// record, which is not FinalTextPending.
+func holdInterimTurn(inst *Instance, facts TurnFacts, hs *HookStatus, sub Substate, to string, now time.Time) bool {
 	if inst == nil || !facts.FinalTextPending || !IsClaudeCompatible(inst.Tool) ||
-		normalizeStatusString(to) == string(StatusError) {
+		normalizeStatusString(to) == string(StatusError) || sub == tmux.SubstateInteractiveMenu {
 		return false
 	}
-	if hs != nil && hs.Status != "" && hs.Status != "running" && !facts.At.IsZero() &&
-		!hs.UpdatedAt.Add(interimHookSlack).Before(facts.At) {
+	if hookAfterText(hs, facts) {
 		return false
 	}
-	if facts.At.IsZero() {
-		// No record time to bound the hold by: only a live "running" hook holds.
-		return hs != nil && hs.Status == "running"
+	if hs != nil && hs.Status == "running" {
+		return true
 	}
-	return now.Sub(facts.At) < interimHoldMax
+	last := facts.At
+	if facts.LastWrite.After(last) {
+		last = facts.LastWrite
+	}
+	return !last.IsZero() && now.Sub(last) < interimHoldMax
+}
+
+// hookAfterText reports a non-running hook event received at or after the
+// turn's newest text (or tool record, for a turn with no text yet).
+func hookAfterText(hs *HookStatus, facts TurnFacts) bool {
+	return hs != nil && hs.Status != "" && hs.Status != "running" && !facts.At.IsZero() &&
+		!hs.UpdatedAt.Add(interimHookSlack).Before(facts.At)
+}
+
+// interimTurnEnded reports that a turn whose newest text is interim has in
+// fact ended: the Stop (or an exit) came after that text, so the text is the
+// last the turn wrote, not a mid-turn excerpt.
+func interimTurnEnded(hs *HookStatus, facts TurnFacts) bool {
+	return facts.FinalTextPending && hookAfterText(hs, facts) && (hs.Event == "Stop" || hs.Status == "dead")
 }
 
 // claudeTurnStillRunning reports whether a Claude pane read as waiting or idle

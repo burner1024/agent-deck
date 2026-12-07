@@ -254,9 +254,11 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if text := strings.TrimSpace(ev.Text); text != "" && text != strings.TrimSpace(ev.DoneSummary) {
 			b.WriteString(indentLines(text, "    "))
 			b.WriteByte('\n')
-			if note := recordGapNote(ev); note != "" {
-				b.WriteString("    [" + note + "]\n")
-			}
+		}
+		// The note prints with or without the text, as drainContextHeader
+		// tells the reader it will.
+		if note := recordGapNote(ev); note != "" {
+			b.WriteString("    [" + note + "]\n")
 		}
 	}
 	return b.String()

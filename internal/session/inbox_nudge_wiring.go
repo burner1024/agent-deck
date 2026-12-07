@@ -216,7 +216,7 @@ func wakeLineFor(target *Instance, message string) string {
 	if !wakeNeedsDrainHint(target) {
 		return message
 	}
-	line := strings.TrimSuffix(strings.TrimSpace(message), nudgeContextSuffix)
+	line := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(message), nudgeContextSuffix), digestContextSuffix)
 	return line + " · run `agent-deck inbox drain --json " + target.ID + "` for the details"
 }
 

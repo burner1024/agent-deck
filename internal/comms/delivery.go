@@ -389,7 +389,7 @@ func WakeLine(pending []Exported, names Names, maxBytes int) (string, []Exported
 			urgent++
 		}
 	}
-	head := fmt.Sprintf("%s %d pending (%d urgent; %s; no need to re-read the children):", WakePrefix, len(pending), urgent, DataNote)
+	head := fmt.Sprintf("%s %d pending (%d urgent; %s; re-read a child only where its record says the text was cut):", WakePrefix, len(pending), urgent, DataNote)
 	var b strings.Builder
 	b.WriteString(head)
 	var whole, preview []Exported

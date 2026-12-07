@@ -85,10 +85,14 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	// outlived the hook fast path) with interim text is no turn end: the
 	// record waits for the final text or a turn-end hook. Only the poll pass
 	// retries a false; it keeps its key uncommitted.
-	if classified && holdInterimTurn(inst, facts, d.statusSnapshot(inst.ID), to, time.Now()) {
+	hs := d.statusSnapshot(inst.ID)
+	if classified && holdInterimTurn(inst, facts, hs, Substate(event.Substate), to, time.Now()) {
 		commsLog.Debug("turn_interim_held", slog.String("child", inst.ID), slog.String("uuid", facts.UUID))
 		return event, false
 	}
+	// A turn that stopped with no text after its last tool call: its newest
+	// text is the last it wrote, not a mid-turn excerpt.
+	interim := facts.FinalTextPending && !interimTurnEnded(hs, facts)
 	var piv piTurnVerdict
 	if pi != nil {
 		piv = *pi
@@ -232,15 +236,14 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		facts.Question = false
 	}
 	prev := LastTurnJournalEntry(inst.ID)
-	// The turn's end after a record built mid-turn: this record supersedes
-	// that one. A sender the wider scan still could not reach is the interim
-	// record's, which named this same open turn's prompt.
+	// Newer text of the same turn after a record built mid-turn (its end, or
+	// a later mid-turn stop): this record supersedes that one. Only the same
+	// prompt makes it the same turn; with either prompt unknown the records
+	// stay apart.
 	supersedes := ""
-	if prev != nil && prev.Interim && prev.UUID != "" && prev.UUID != facts.UUID && !facts.FinalTextPending {
+	if prev != nil && prev.Interim && prev.UUID != "" && prev.UUID != facts.UUID &&
+		prev.PromptUUID != "" && prev.PromptUUID == facts.PromptUUID {
 		supersedes = prev.UUID
-		if facts.Trigger == TurnTriggerUnknown && strings.TrimSpace(facts.FromID) == "" && prev.FromID != "" {
-			facts.Trigger, facts.FromID = prev.Trigger, prev.FromID
-		}
 	}
 	classPrev := prev
 	if last, ok := d.lastSelfTurn[inst.ID]; ok && prev == nil {
@@ -284,18 +287,19 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 
 	text := CapTurnText(facts.Text, cfg.GetMaxTextBytes())
 	entry := TurnJournalEntry{
-		TS:       event.Timestamp,
-		Child:    inst.ID,
-		Profile:  profile,
-		Status:   to,
-		Tier:     tier,
-		Trigger:  facts.Trigger,
-		UUID:     facts.UUID,
-		TextHash: facts.TextHash,
-		Text:     text,
-		Question: facts.Question,
-		FromID:   facts.FromID,
-		Interim:  facts.FinalTextPending,
+		TS:         event.Timestamp,
+		Child:      inst.ID,
+		Profile:    profile,
+		Status:     to,
+		Tier:       tier,
+		Trigger:    facts.Trigger,
+		UUID:       facts.UUID,
+		TextHash:   facts.TextHash,
+		Text:       text,
+		Question:   facts.Question,
+		FromID:     facts.FromID,
+		Interim:    interim,
+		PromptUUID: facts.PromptUUID,
 	}
 	if facts.HasDone {
 		entry.DoneStatus = facts.Done.Status
@@ -304,7 +308,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	event.Tier = tier
 	event.Trigger = facts.Trigger
 	event.TurnUUID = facts.UUID
-	event.TurnTextInterim = facts.FinalTextPending
+	event.TurnTextInterim = interim
 	event.SupersedesTurn = supersedes
 	if text != facts.Text {
 		event.TextCut, event.TextFullBytes = true, len(facts.Text)
