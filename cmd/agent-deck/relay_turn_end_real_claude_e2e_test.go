@@ -461,11 +461,25 @@ func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {
 		t.Fatalf("the mid-turn record does not say where the reply is:\n%s", peek)
 	}
 
-	approve := exec.Command("tmux", "send-keys", "-t", child.tmux, "Enter")
-	approve.Env = e.env
-	if out, err := approve.CombinedOutput(); err != nil {
-		t.Fatalf("approve: %v %s", err, out)
-	}
+	// The hook fires before the dialog takes keys: answer "1. Yes" once the
+	// dialog shows, again while it stays up.
+	const dialog = "Do you want to proceed?"
+	e.waitPaneOf(child, "the permission dialog", 30*time.Second, func(p string) bool { return strings.Contains(p, dialog) })
+	issue2530WaitFor(t, 30*time.Second, "the dialog to take the approval", func() bool {
+		approve := exec.Command("tmux", "send-keys", "-t", child.tmux, "1")
+		approve.Env = e.env
+		if out, err := approve.CombinedOutput(); err != nil {
+			t.Fatalf("approve: %v %s", err, out)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if !strings.Contains(e.paneOf(child), dialog) {
+				return true
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return false
+	})
 	var got []map[string]any
 	issue2530WaitFor(t, 90*time.Second, "the end_turn reply", func() bool {
 		e.pass()
