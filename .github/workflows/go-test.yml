@@ -28,9 +28,13 @@ on:
         description: Run only the shards and their gate; skip the comms matrix and native SSH jobs, which PRs don't require.
         type: boolean
         default: false
+  # The fork's dev and fix branches too: nothing of agent-deck builds or
+  # tests on our hosts, so a pushed branch is tested here.
   push:
     branches:
       - main
+      - dev
+      - 'fix/**'
     paths:
       - '**.go'
       - 'go.mod'
@@ -68,20 +72,8 @@ permissions:
   contents: read
 
 jobs:
-  comms-matrix:
-    # Advisory for the first week; promote only after clean real-PR runs.
-    # advisory: true keeps a failing rig leg from turning the whole Go tests
-    # run red; the leg reports a warning in its summary instead.
-    # Off the PR critical path (post-tag CI queue): on a PR the four rig
-    # legs run only when the rig itself changes (changes.outputs.comms);
-    # every Go push to main still runs them, and comms-matrix.yml runs
-    # nightly on its own schedule.
-    name: Comms matrix advisory
-    needs: changes
-    if: needs.changes.outputs.comms == 'true' && !inputs.shards_only
-    uses: ./.github/workflows/comms-matrix.yml
-    with:
-      advisory: true
+  # No comms-matrix job in the fork: 90654c36 removed comms-matrix.yml with the
+  # scheduled workflows, and a call to a missing workflow fails the whole run.
 
   # Docs-only PRs still need the required check to REPORT, but running the
   # full race suite for a README tweak is waste. Decide once here; the shards,
@@ -458,7 +450,8 @@ jobs:
   native-ssh-macos:
     name: Required macOS native SSH acceptance
     needs: changes
-    if: needs.changes.outputs.go == 'true' && !inputs.shards_only
+    # Forks rarely get a hosted macOS runner: the job is cancelled and fails the run.
+    if: github.repository == 'asheshgoplani/agent-deck' && needs.changes.outputs.go == 'true' && !inputs.shards_only
     runs-on: macos-latest
     timeout-minutes: 25
     env:
