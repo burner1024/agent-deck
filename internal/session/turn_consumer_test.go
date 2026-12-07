@@ -86,6 +86,20 @@ func tcFeedback(uuid, promptID, reason string) string {
 	return fxUser(uuid, "Stop hook feedback:\n"+reason, map[string]any{"promptId": promptID, "isMeta": true})
 }
 
+// tcNotification is a workflow's task notification as Claude Code writes it:
+// its markup unescaped (json.Marshal would write \u003c, which no transcript
+// holds).
+func tcNotification(uuid, taskID string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{"type": "user", "uuid": uuid, "isSidechain": false,
+		"turnOrigin": "task_notification", "origin": map[string]any{"kind": "task-notification"},
+		"message": map[string]any{"role": "user", "content": "<task-notification>\n<task-id>" + taskID +
+			"</task-id>\n<status>completed</status>\n<summary>Dynamic workflow completed</summary>\n</task-notification>"}})
+	return strings.TrimSpace(b.String())
+}
+
 func tcStopSummary() string {
 	b, _ := json.Marshal(map[string]any{"type": "system", "subtype": "stop_hook_summary", "isSidechain": false, "preventedContinuation": false})
 	return string(b)
@@ -255,6 +269,16 @@ func TestTurnConsumer_StopFailureEndsTurn(t *testing.T) {
 	eqTexts(t, "sender", f.senderTexts(t), "ended with API error: API Error: 400 bad")
 }
 
+// SessionEnd closes a turn only the transcript shows (its prompt was never
+// spooled), even when SessionEnd is the child's first spool entry.
+func TestTurnConsumer_SessionEndClosesTranscriptOnlyTurn(t *testing.T) {
+	f := newTCFixture(t)
+	f.appendTurn(t, fxHuman("u1", "migrate"), fxAssistantText("a1", "Running the migration now."))
+	f.spool(t, TurnKindSessionEnd, "", nil)
+	f.pass("waiting")
+	eqTexts(t, "parent", f.parentTexts(t), "the session stopped mid-turn; this is its last text:\nRunning the migration now.")
+}
+
 // Change 11: without StopFailure (no hook for it), an API error record as the
 // newest record, no Stop and no growth for the bound ends the turn.
 func TestTurnConsumer_APIErrorFallback(t *testing.T) {
@@ -313,7 +337,7 @@ func TestTurnConsumer_OwedSenderPaidOnAnyTrigger(t *testing.T) {
 	eqTexts(t, "parent while work runs", f.parentTexts(t))
 	eqTexts(t, "sender while work runs", f.senderTexts(t))
 	f.prompt(t, "p2", "a person types")
-	f.appendTurn(t, fxWorkflowNotification("u2", "wf1"), tcPrompt("u3", "p2", "a person types"), fxAssistantText("a3", "build passed"))
+	f.appendTurn(t, tcNotification("u2", "wf1"), tcPrompt("u3", "p2", "a person types"), fxAssistantText("a3", "build passed"))
 	f.stop(t, "p2", "build passed", false)
 	f.appendTurn(t, fxTurnDuration(0))
 	f.pass("waiting")

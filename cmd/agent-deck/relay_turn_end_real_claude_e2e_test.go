@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -77,11 +78,17 @@ func (m *relayModel) serve(w http.ResponseWriter, r *http.Request) {
 		} `json:"messages"`
 		Tools []json.RawMessage `json:"tools"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err == nil {
+		err = json.Unmarshal(body, &q)
+	}
+	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	part, toolResult, feedback := "", false, false
+	// Claude Code passes a blocking Stop hook's reason to the model as a
+	// system message, not in the last user message.
+	part, toolResult, feedback := "", false, strings.Contains(string(body), "PROBE-FEEDBACK")
 	for i := len(q.Messages) - 1; i >= 0 && part == ""; i-- {
 		if q.Messages[i].Role == "user" {
 			part = relayPartRE.FindString(string(q.Messages[i].Content))
@@ -90,7 +97,6 @@ func (m *relayModel) serve(w http.ResponseWriter, r *http.Request) {
 	if n := len(q.Messages); n > 0 && q.Messages[n-1].Role == "user" {
 		last := string(q.Messages[n-1].Content)
 		toolResult = strings.Contains(last, "tool_result")
-		feedback = strings.Contains(last, "PROBE-FEEDBACK")
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, _ := w.(http.Flusher)
@@ -484,8 +490,8 @@ func TestRelayTurnEndE2E_ForeignBlockedStop(t *testing.T) {
 		e.pass()
 	}
 	got = relayReplies(e.replies(sender, child))
-	if len(got) != 1 || recordText(got[0]) != relayBlockFinal {
-		t.Fatalf("replies = %v, want one with %q", got, relayBlockFinal)
+	if len(got) != 1 || recordText(got[0]) != relayBlockFinal || !strings.HasSuffix(fmt.Sprint(got[0]["prompt_key"]), "#1") {
+		t.Fatalf("replies = %v, want one with %q under the first continuation's key", got, relayBlockFinal)
 	}
 	if _, err := os.Stat(filepath.Join(e.root, "block-hook.log.blocked")); err != nil {
 		t.Fatalf("the foreign hook never blocked: %v", err)

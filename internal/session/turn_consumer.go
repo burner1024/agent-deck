@@ -461,16 +461,28 @@ func (p *childTurnPass) applyEntry(e TurnSpoolEntry) {
 			}
 		}
 	case TurnKindSessionEnd:
+		matched := false
 		for _, t := range p.st.Turns {
-			if !t.Closed && (e.SessionID == "" || t.SessionID == e.SessionID) {
-				t.SessionEnd = true
+			if !t.Closed && sameTurnSession(t, e) {
+				t.SessionEnd, matched = true, true
 			}
+		}
+		if !matched {
+			// The turn may be one only the transcript shows (opened by a
+			// prompt no hook spooled): pair it after the transcript read.
+			p.deferred = append(p.deferred, e)
 		}
 	case TurnKindAttention:
 		if t := p.turnForEntry(e); t != nil {
 			p.attentionNote(t, e)
 		}
 	}
+}
+
+// sameTurnSession reports whether entry e may belong to turn t by session: a
+// turn opened from the transcript alone has no session id of its own.
+func sameTurnSession(t *consumerTurn, e TurnSpoolEntry) bool {
+	return e.SessionID == "" || t.SessionID == "" || t.SessionID == e.SessionID
 }
 
 // turnForEntry finds the open turn an entry belongs to: by prompt id, else
@@ -484,7 +496,7 @@ func (p *childTurnPass) turnForEntry(e TurnSpoolEntry) *consumerTurn {
 	}
 	for i := len(p.st.Turns) - 1; i >= 0; i-- {
 		t := p.st.Turns[i]
-		if !t.Closed && (e.SessionID == "" || t.SessionID == e.SessionID) {
+		if !t.Closed && sameTurnSession(t, e) {
 			return t
 		}
 	}
