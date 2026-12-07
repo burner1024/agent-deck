@@ -48,7 +48,8 @@ func userSettingsFixture(exe string) string {
     "PermissionRequest": [{"hooks": [{"type": "command", "command": "` + exe + ` hook-handler"}]}],
     "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "` + exe + ` hook-handler", "async": true}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "` + exe + ` hook-handler", "async": true}]}],
-    "PreCompact": [{"hooks": [{"type": "command", "command": "` + exe + ` hook-handler"}]}]
+    "PreCompact": [{"hooks": [{"type": "command", "command": "` + exe + ` hook-handler"}]}],
+    "StopFailure": [{"hooks": [{"type": "command", "command": "` + exe + ` hook-handler"}]}]
   },
   "env": {"FOO": "bar"},
   "zeta": {"nested": [1, 2, {"deep": true}]},

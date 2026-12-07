@@ -101,6 +101,11 @@ type TransitionDaemon struct {
 	// re-observation of the same turn from a new one.
 	lastSelfTurn map[string]TurnJournalEntry
 
+	// turnLocks holds the turn consumer's per-profile lock (turn_spool.go)
+	// for the daemon's life; turnPrunedAt paces the turn spool's TTL prune.
+	turnLocks    map[string]*os.File
+	turnPrunedAt time.Time
+
 	// codexTurns is the per-(profile, child) memory of observed Codex runs
 	// that makes every real Codex turn end yield exactly one record
 	// (issue #2900, codex_turn_tracker.go). codexComposerIdle replaces the
@@ -763,6 +768,9 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	// Runs on EVERY pass, the first scan included — see the FIRST SCAN note on
 	// recordTerminalTurns for why suppressing it would recreate the field bug.
 	d.recordTerminalTurns(profile, byID, statuses, hookStatuses)
+	// Claude children: the reply record comes from the turn's end (the turn
+	// spool and the transcript), never from the status paths above or below.
+	d.consumeTurns(profile, byID, statuses)
 	// Comms Ledger: a second, independent store fed from the producers'
 	// spool. Runs after the inbox path so nothing above changes.
 	d.ingestCommsSpool(profile, byID)
@@ -804,6 +812,9 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 
 		if !notifyEnabled || !instanceAcceptsTransitionEvents(inst) {
 			continue
+		}
+		if turnConsumerOwns(inst) {
+			continue // the turn consumer records a Claude turn at its end
 		}
 		// Issue #2469: every emission path goes through emitTurn, which
 		// classifies the turn from the transcript and journals it once. A
@@ -1116,6 +1127,9 @@ func (d *TransitionDaemon) recordTerminalTurns(
 		if pinst := byID[id]; pinst != nil && strings.EqualFold(strings.TrimSpace(pinst.Tool), "pi") {
 			snap = d.statusSnapshot(id) // the one read of this candidate, orphan and verdict alike
 			d.recordOrphanedPiRuns(profile, pinst, byID, snap, notifyEnabled)
+		}
+		if turnConsumerOwns(byID[id]) {
+			continue // the turn consumer records a Claude turn at its end
 		}
 		if !isRecordableTurnStatus(to) {
 			if notifyEnabled {
@@ -1522,6 +1536,10 @@ func (d *TransitionDaemon) shutdown() {
 	// logEvent/logMissed writes aren't lost when the process exits.
 	d.Flush()
 	d.closeCommsLedgers()
+	for profile, lock := range d.turnLocks {
+		_ = lock.Close()
+		delete(d.turnLocks, profile)
+	}
 	for _, s := range d.storages {
 		if s != nil {
 			_ = s.Close()
@@ -1827,7 +1845,8 @@ func (d *TransitionDaemon) emitHookTransitionCandidates(
 			normalizeStatusString(current[id]) == string(StatusRunning) && backgroundWorkHoldsTurn(inst) {
 			// The held turn may be the only one that names a tagged send's
 			// sender; remember it so the turn that settles the work replies.
-			if facts, ok := instanceTurnFacts(inst); ok {
+			// The turn consumer keeps its own owed senders.
+			if facts, ok := instanceTurnFacts(inst); ok && !turnConsumerOwns(inst) {
 				rememberHeldSend(inst.ID, facts)
 			}
 			continue
@@ -1866,6 +1885,9 @@ func (d *TransitionDaemon) emitHookTransitionCandidates(
 		// for an interactive agent, so omitting it would miss most alerts.
 		d.notifyDesktop(profile, inst, to)
 
+		if turnConsumerOwns(inst) {
+			continue // the turn consumer records a Claude turn at its end
+		}
 		_, _ = d.emitTurn(profile, inst, byID, string(StatusRunning), to, candidate.Timestamp, false)
 	}
 }

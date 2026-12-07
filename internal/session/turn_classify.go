@@ -190,6 +190,16 @@ type TurnFacts struct {
 	// At is the assistant record's own timestamp (zero when the record has
 	// none), so a consumer can tell which observed edge the facts belong to.
 	At time.Time
+	// PromptKey, ExtraFrom and Note are set by the turn consumer only (see
+	// TransitionNotificationEvent): its turns are identified by prompt.
+	PromptKey string
+	ExtraFrom []string
+	Note      string
+}
+
+// PromptKeySignal is the turn signal of a turn consumer record.
+func PromptKeySignal(promptKey string) string {
+	return "turn:p:" + promptKey
 }
 
 // Signal is the per-turn identity the notifier dedups and fingerprints on:
@@ -463,8 +473,16 @@ func attentionClass(status string) string {
 func ClassifyTurnTier(facts TurnFacts, status string, prev *TurnJournalEntry) string {
 	if prev != nil && attentionClass(prev.Status) == attentionClass(status) &&
 		(!facts.HasDone || (prev.DoneStatus == facts.Done.Status && prev.DoneSummary == facts.Done.Summary)) {
-		sameTurn := facts.UUID != "" && prev.UUID == facts.UUID
-		sameTextNoUUID := facts.UUID == "" && facts.TextHash != "" && prev.TextHash == facts.TextHash
+		// The turn consumer's records are identified by prompt (#2481's
+		// identity rules apply to its key); the background-repeat rule below
+		// applies to every record.
+		var sameTurn, sameTextNoUUID bool
+		if facts.PromptKey != "" {
+			sameTurn = prev.PromptKey == facts.PromptKey
+		} else {
+			sameTurn = facts.UUID != "" && prev.UUID == facts.UUID
+			sameTextNoUUID = facts.UUID == "" && facts.TextHash != "" && prev.TextHash == facts.TextHash
+		}
 		repeatedBackground := facts.TextHash != "" && prev.TextHash == facts.TextHash &&
 			(facts.Trigger == TurnTriggerTask || facts.Trigger == TurnTriggerSystem || facts.Trigger == TurnTriggerInbox)
 		if sameTurn || sameTextNoUUID || repeatedBackground {

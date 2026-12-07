@@ -570,6 +570,14 @@ func journalTurnEvent(e TurnJournalEntry, stale bool) TransitionNotificationEven
 		Seq:            e.Seq,
 		FromID:         e.FromID,
 		LastOutputHash: TurnFacts{UUID: e.UUID, TextHash: e.TextHash}.Signal(),
+		PromptKey:      e.PromptKey,
+		ExtraFrom:      e.ExtraFrom,
+		Note:           e.Note,
+	}
+	if e.PromptKey != "" {
+		// A turn consumer record: the producer committed it under its prompt
+		// key, so the pull renders each turn once whatever its assistant uuid.
+		ev.LastOutputHash = PromptKeySignal(e.PromptKey)
 	}
 	if e.DoneStatus != "" {
 		ev.Kind = transitionKindFinished

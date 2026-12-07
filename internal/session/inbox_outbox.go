@@ -608,15 +608,15 @@ func countNonblankInboxRecords(path string) (int, error) {
 //
 // sender is the session a tagged send's reply must also reach (see
 // replySenderFor), resolved independently of the parent.
-func (n *TransitionNotifier) resolveParentIDForInbox(event TransitionNotificationEvent) (parent, sender *Instance, transient bool, reason string) {
+func (n *TransitionNotifier) resolveParentIDForInbox(event TransitionNotificationEvent) (parent, sender *Instance, extras []*Instance, transient bool, reason string) {
 	storage, err := NewStorageWithProfile(event.Profile)
 	if err != nil {
-		return nil, nil, true, ""
+		return nil, nil, nil, true, ""
 	}
 	defer storage.Close()
 	instances, _, err := storage.LoadWithGroups()
 	if err != nil {
-		return nil, nil, true, ""
+		return nil, nil, nil, true, ""
 	}
 	byID := make(map[string]*Instance, len(instances))
 	for _, inst := range instances {
@@ -627,13 +627,21 @@ func (n *TransitionNotifier) resolveParentIDForInbox(event TransitionNotificatio
 	if child == nil {
 		// Child removed between commit/observe and resolve — terminal, but the
 		// operator should know a completion was dropped (audit B5).
-		return nil, nil, false, deadLetterReasonChildMissing
+		return nil, nil, nil, false, deadLetterReasonChildMissing
 	}
 	if child.NoTransitionNotify {
-		return nil, nil, false, deadLetterReasonNoNotify
+		return nil, nil, nil, false, deadLetterReasonNoNotify
 	}
 	parent, reason = n.resolveInboxParent(event, child, byID)
-	return parent, replySenderFor(event, child, parent, byID), false, reason
+	sender = replySenderFor(event, child, parent, byID)
+	for _, id := range event.ExtraFrom {
+		extra := event
+		extra.FromID = strings.TrimSpace(id)
+		if s := replySenderFor(extra, child, parent, byID); s != nil && (sender == nil || s.ID != sender.ID) {
+			extras = append(extras, s)
+		}
+	}
+	return parent, sender, extras, false, reason
 }
 
 // resolveInboxParent applies the conductor/orphan/missing-parent guards to a
@@ -699,7 +707,7 @@ func replySenderFor(event TransitionNotificationEvent, child, parent *Instance, 
 // retryable error (storage/fs) occurred. committed=false, transient=false means
 // terminally undeliverable — the caller dead-letters.
 func (n *TransitionNotifier) commitEventToInbox(event TransitionNotificationEvent) (committed bool, transient bool, reason string) {
-	parent, sender, t, reason := n.resolveParentIDForInbox(event)
+	parent, sender, extras, t, reason := n.resolveParentIDForInbox(event)
 	if t {
 		return false, true, ""
 	}
@@ -711,7 +719,7 @@ func (n *TransitionNotifier) commitEventToInbox(event TransitionNotificationEven
 		// No parent holds the turn (a top-level conductor, a peer, an unowned
 		// or retried record): the session that asked still gets its answer,
 		// without waiting on the unowned ledger.
-		n.commitReplyToSender(sender, reply)
+		n.replyToSenders(sender, extras, reply)
 		return committed, transient, reason
 	}
 	parentID := parent.ID
@@ -732,17 +740,17 @@ func (n *TransitionNotifier) commitEventToInbox(event TransitionNotificationEven
 		commsLog.Debug("commit_skipped_known_turn",
 			slog.String("parent", parentID), slog.String("turn", event.TurnFingerprint))
 		n.clearCommitBackpressure(event.ChildSessionID)
-		n.commitReplyToSender(sender, reply)
+		n.replyToSenders(sender, extras, reply)
 		return true, false, ""
 	}
 	stored, outcome, err := commitToInbox(parentID, event)
 	if err != nil {
 		// The turn is retried on the next poll, but the sender's answer must
 		// not wait on the parent's backlog.
-		n.commitReplyToSender(sender, reply)
+		n.replyToSenders(sender, extras, reply)
 		return false, true, ""
 	}
-	n.commitReplyToSender(sender, reply)
+	n.replyToSenders(sender, extras, reply)
 	if outcome == inboxCommitUnchanged {
 		return true, false, ""
 	}
@@ -824,8 +832,10 @@ func pendingSameRecord(parentID string, event TransitionNotificationEvent) bool 
 		if fp == "" {
 			fp = TurnFingerprint(ev)
 		}
+		// A note (turn consumer) is replaced while pending: the same key with
+		// new text is a newer note, not the same record.
 		if ev.ChildSessionID == event.ChildSessionID && fp == event.TurnFingerprint &&
-			ev.Kind == event.Kind && ev.Tier == event.Tier {
+			ev.Kind == event.Kind && ev.Tier == event.Tier && (event.Note == "" || ev.Text == event.Text) {
 			return true
 		}
 	}
@@ -889,33 +899,82 @@ func parentWakeEvent(event TransitionNotificationEvent, parent *Instance) Transi
 // idempotent: a reply the sender already consumed is not committed again,
 // and one still pending is replaced in place without a second wake. A
 // failure is logged; the turn's own retry (if any) tries again.
-func (n *TransitionNotifier) commitReplyToSender(sender *Instance, event TransitionNotificationEvent) {
+func (n *TransitionNotifier) commitReplyToSender(sender *Instance, event TransitionNotificationEvent) error {
 	if sender == nil {
-		return
+		return nil
 	}
 	if event.TurnFingerprint == "" {
 		event.TurnFingerprint = TurnFingerprint(event)
 	}
 	if turnAlreadyConsumed(sender.ID, event.TurnFingerprint) {
-		return
+		return nil
 	}
 	event.TargetSessionID = sender.ID
 	event.TargetKind = InboxTargetKindReply
-	event.Tier = TurnTierUrgent
+	if event.Note == "" || event.Note == TurnNoteFollowUp {
+		event.Tier = TurnTierUrgent // a reply wakes the asker; a note keeps its tier
+	}
 	event.DeliveryResult = transitionDeliveryCommitted
 	event.DeadLetterReason = ""
 	stored, outcome, err := commitToInbox(sender.ID, event)
 	if err != nil {
 		commsLog.Warn("reply_commit_failed",
 			slog.String("sender", sender.ID), slog.String("child", event.ChildSessionID), slog.String("error", err.Error()))
-		return
+		return fmt.Errorf("committing reply to sender %s: %w", sender.ID, err)
 	}
 	if outcome == inboxCommitReplaced || outcome == inboxCommitUnchanged {
 		// The same answer is already pending; do not announce a retry.
-		return
+		return nil
 	}
 	n.logEvent(event)
-	n.wakeCommittedInbox(sender, stored)
+	if event.Tier == TurnTierUrgent {
+		n.wakeCommittedInbox(sender, stored)
+	}
+	return nil
+}
+
+// replyToSenders commits the reply copies of event: to its sender and to
+// each extra sender (an owed sender, an absorbed message), resolved by
+// replySenderFor's rules in resolveParentIDForInbox. A failed copy is kept for the turn consumer's
+// bounded retry (takeReplyFailures); other producers log and move on, as
+// before.
+func (n *TransitionNotifier) replyToSenders(sender *Instance, extras []*Instance, reply TransitionNotificationEvent) {
+	n.noteReplyFailure(sender, reply, n.commitReplyToSender(sender, reply))
+	for _, s := range extras {
+		extra := reply
+		extra.FromID = s.ID
+		extra.ExtraFrom = nil
+		n.noteReplyFailure(s, extra, n.commitReplyToSender(s, extra))
+	}
+}
+
+// FailedReply is a reply copy whose commit failed, kept for a retry.
+type FailedReply struct {
+	SenderID string                      `json:"sender"`
+	Event    TransitionNotificationEvent `json:"event"`
+}
+
+func (n *TransitionNotifier) noteReplyFailure(sender *Instance, event TransitionNotificationEvent, err error) {
+	if err == nil || sender == nil || event.PromptKey == "" {
+		return
+	}
+	n.replyFailMu.Lock()
+	defer n.replyFailMu.Unlock()
+	if n.replyFailures == nil {
+		n.replyFailures = map[string][]FailedReply{}
+	}
+	child := strings.TrimSpace(event.ChildSessionID)
+	n.replyFailures[child] = append(n.replyFailures[child], FailedReply{SenderID: sender.ID, Event: event})
+}
+
+// takeReplyFailures returns and forgets the failed reply copies of child's
+// records since the last call.
+func (n *TransitionNotifier) takeReplyFailures(childID string) []FailedReply {
+	n.replyFailMu.Lock()
+	defer n.replyFailMu.Unlock()
+	out := n.replyFailures[strings.TrimSpace(childID)]
+	delete(n.replyFailures, strings.TrimSpace(childID))
+	return out
 }
 
 // noteCommitBackpressure logs a saturated parent inbox ONCE per child: from

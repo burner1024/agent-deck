@@ -91,6 +91,9 @@ func (d *TransitionDaemon) confirmIdleExits(profile string, byID map[string]*Ins
 		if _, restarting := readRestartToken(id); restarting {
 			continue
 		}
+		if inst := byID[id]; turnConsumerOwns(inst) && consumerHasOpenTurn(profile, id) {
+			continue // an open turn closes by the turn consumer's process rule
+		}
 		if !seen {
 			entry = idleExitEntry{from: normalizeStatusString(prev[id])}
 		}

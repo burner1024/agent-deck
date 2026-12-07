@@ -146,5 +146,8 @@ func eventAnswersSend(event TransitionNotificationEvent) bool {
 	if strings.TrimSpace(event.FromID) == "" {
 		return false
 	}
+	if event.PromptKey != "" {
+		return true // the turn consumer sets FromID only on a turn that answers it
+	}
 	return event.Trigger == TurnTriggerSend || event.Trigger == TurnTriggerTask
 }

@@ -288,6 +288,9 @@ var hookEventConfigs = []claudeHookEventConfig{
 	{Event: "Notification", Matcher: "permission_prompt|elicitation_dialog", Async: true},
 	{Event: "SessionEnd", Async: true},
 	{Event: "PreCompact", Async: false},
+	// StopFailure is the end of a turn an API error ended: Claude Code fires
+	// no Stop then. Synchronous, so its turn spool entry is ordered like a Stop's.
+	{Event: "StopFailure", Async: false},
 }
 
 // InjectClaudeHooks injects agent-deck hook entries into Claude Code's settings.json.
