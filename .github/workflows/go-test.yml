@@ -450,7 +450,8 @@ jobs:
   native-ssh-macos:
     name: Required macOS native SSH acceptance
     needs: changes
-    if: needs.changes.outputs.go == 'true' && !inputs.shards_only
+    # Forks rarely get a hosted macOS runner: the job is cancelled and fails the run.
+    if: github.repository == 'asheshgoplani/agent-deck' && needs.changes.outputs.go == 'true' && !inputs.shards_only
     runs-on: macos-latest
     timeout-minutes: 25
     env:
