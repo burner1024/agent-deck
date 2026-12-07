@@ -155,6 +155,14 @@ func newRelayEnv(t *testing.T) *relayEnv {
 	}
 	e := &relayEnv{issue2530Env: newIssue2530Env(t), model: newRelayModel(t)}
 	t.Cleanup(e.killDetached)
+	// Claude's hooks run `agent-deck hook-handler` by name: the binary under
+	// test must be the first agent-deck on the PATH its panes inherit.
+	e.bin = agentDeckBinaryAs(t, "agent-deck")
+	for i, kv := range e.env {
+		if strings.HasPrefix(kv, "PATH=") {
+			e.env[i] = "PATH=" + filepath.Dir(e.bin) + string(os.PathListSeparator) + strings.TrimPrefix(kv, "PATH=")
+		}
+	}
 	e.env = append(e.env,
 		"ANTHROPIC_BASE_URL="+e.model.srv.URL,
 		"ANTHROPIC_API_KEY=e2e-dummy-key",
@@ -166,7 +174,7 @@ func newRelayEnv(t *testing.T) *relayEnv {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(cfgDir, "config.toml"), fmt.Sprintf("[claude]\ncommand = %q\n", claude), 0o600)
+	writeFile(t, filepath.Join(cfgDir, "config.toml"), fmt.Sprintf("[claude]\ncommand = %q\ndangerous_mode = false\n", claude), 0o600)
 	e.cliRelay("hooks", "install")
 	return e
 }
@@ -283,13 +291,7 @@ func (e *relayEnv) replies(sender, child relaySession) []map[string]any {
 // leaves on disk, without waiting that long.
 func (e *relayEnv) ageHook(child relaySession, age time.Duration) {
 	e.t.Helper()
-	var path string
-	_ = filepath.WalkDir(e.root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() == child.id+".json" && filepath.Base(filepath.Dir(p)) == "hooks" {
-			path = p
-		}
-		return nil
-	})
+	path := e.hookPath(child)
 	if path == "" {
 		e.t.Fatalf("no hook status file for %s under %s", child.id, e.root)
 	}
@@ -309,6 +311,35 @@ func (e *relayEnv) ageHook(child relaySession, age time.Duration) {
 	writeFile(e.t, path, string(out), 0o600)
 }
 
+// hookPath is the child's hook status file, "" while none was written.
+func (e *relayEnv) hookPath(child relaySession) string {
+	var path string
+	_ = filepath.WalkDir(e.root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == child.id+".json" && filepath.Base(filepath.Dir(p)) == "hooks" {
+			path = p
+		}
+		return nil
+	})
+	return path
+}
+
+// hookEvent is the last hook event the child's status file records.
+func (e *relayEnv) hookEvent(child relaySession) string {
+	path := e.hookPath(child)
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		Event string `json:"event"`
+	}
+	_ = json.Unmarshal(b, &st)
+	return st.Event
+}
+
 func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
 	e := newRelayEnv(t)
 	part := "PART-HOLD"
@@ -319,7 +350,7 @@ func TestRelayTurnEndE2E_LongToolCallMakesNoMidTurnReply(t *testing.T) {
 	e.pass() // baseline
 
 	e.startTurn(sender, child, part)
-	e.waitPaneOf(child, "the tool call running", 30*time.Second, func(p string) bool { return strings.Contains(p, "Live run") || strings.Contains(p, "release-tool") })
+	issue2530WaitFor(t, 30*time.Second, "the PreToolUse hook of the tool call", func() bool { return e.hookEvent(child) == "PreToolUse" })
 	// The tool call outlives the hook fast path: the pane decides from here.
 	for i := 0; i < 4; i++ {
 		e.ageHook(child, 3*time.Minute)
@@ -359,7 +390,7 @@ func TestRelayTurnEndE2E_EndTurnSupersedesMidTurnStop(t *testing.T) {
 	e.pass()
 
 	e.startTurn(sender, child, part)
-	e.waitPaneOf(child, "the permission prompt", 60*time.Second, func(p string) bool { return strings.Contains(p, "Do you want to proceed") })
+	issue2530WaitFor(t, 60*time.Second, "the PermissionRequest hook", func() bool { return e.hookEvent(child) == "PermissionRequest" })
 	var first []map[string]any
 	issue2530WaitFor(t, 30*time.Second, "the mid-turn record", func() bool {
 		e.pass()
