@@ -1,5 +1,5 @@
 # The reply relay against the real Claude Code CLI and a fake model server
-# (cmd/agent-deck/relay_turn_end_real_claude_e2e_test.go): a change to how a
+# (cmd/agent-deck/*_e2e_test.go that read AGENTDECK_E2E_CLAUDE_BIN): a change to how a
 # child's turn reaches its parent or a sender is checked against the program
 # it reads, not only against fixtures written from its schema.
 
@@ -10,6 +10,7 @@ on:
     paths:
       - '**.go'
       - '.github/workflows/relay-e2e.yml'
+      - 'cmd/agent-deck/testdata/claude_turn_probe_hook.sh'
   push:
     branches:
       - main
@@ -18,6 +19,7 @@ on:
     paths:
       - '**.go'
       - '.github/workflows/relay-e2e.yml'
+      - 'cmd/agent-deck/testdata/claude_turn_probe_hook.sh'
 
 concurrency:
   group: relay-e2e-${{ github.ref }}
@@ -54,4 +56,4 @@ jobs:
           echo "AGENTDECK_E2E_CLAUDE_BIN=$(command -v claude)" >> "$GITHUB_ENV"
           claude --version
       - name: Relay e2e tests
-        run: go test ./cmd/agent-deck -run 'TestRelayTurnEndE2E' -count=1 -v -timeout 20m
+        run: go test ./cmd/agent-deck -run 'TestRelayTurnEndE2E|TestClaudeTurnFactsProbe' -count=1 -v -timeout 20m

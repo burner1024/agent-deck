@@ -41,6 +41,11 @@ type TurnJournalEntry struct {
 	DoneSummary string    `json:"summary,omitempty"`
 	Question    bool      `json:"q,omitempty"`
 	FromID      string    `json:"from_id,omitempty"`
+	// PromptKey, ExtraFrom and Note mirror the event fields of a turn
+	// consumer record, so the remote export renders it as committed.
+	PromptKey string   `json:"prompt_key,omitempty"`
+	ExtraFrom []string `json:"extra_from,omitempty"`
+	Note      string   `json:"note,omitempty"`
 }
 
 // DefaultTurnJournalKeep bounds a child's journal when [inbox] journal_keep

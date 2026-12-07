@@ -201,11 +201,29 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		return result, true
 	}
 
+	return d.emitClassifiedTurn(profile, inst, byID, event, facts, observedFlip, from, to)
+}
+
+// emitClassifiedTurn is emitTurn's tail for a turn whose facts were read: the
+// held-send carry, the self-conductor drop, tiering and the noise rule, the
+// commit and the journal. The turn consumer (turn_consumer.go) enters here
+// with facts.PromptKey set: its turns were never a restart's boot or a fresh
+// start's (no restart token is spent), and it pays owed senders itself.
+func (d *TransitionDaemon) emitClassifiedTurn(profile string, inst *Instance, byID map[string]*Instance, event TransitionNotificationEvent, facts TurnFacts, observedFlip bool, from, to string) (TransitionNotificationEvent, bool) {
+	statsParent := statsParentForIn(inst, byID)
+	selfConductor := isSelfSuppressedConductor(inst)
+	consumed := facts.PromptKey != ""
+	if consumed {
+		event.PromptKey = facts.PromptKey
+		event.ExtraFrom = facts.ExtraFrom
+		event.Note = facts.Note
+		event.LastOutputHash = PromptKeySignal(facts.PromptKey)
+	}
 	// Issue #2473: the task turn that settles background work a held tagged
 	// send started answers that send. Carry the sender over so it receives
 	// the result (the held send turn itself was never recorded).
 	var carried *heldSendOrigin
-	if facts.Trigger == TurnTriggerTask && strings.TrimSpace(facts.FromID) == "" {
+	if !consumed && facts.Trigger == TurnTriggerTask && strings.TrimSpace(facts.FromID) == "" {
 		if carried = loadHeldSend(inst.ID); carried != nil {
 			facts.FromID = carried.FromID
 		}
@@ -217,11 +235,12 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	// path. Drop the others before tiering, journaling, stats and the
 	// notifier's registry load: they were 42% of all transition frames.
 	if selfConductor && !facts.HasDone &&
-		!eventAnswersSend(TransitionNotificationEvent{FromID: facts.FromID, Trigger: facts.Trigger}) {
+		!eventAnswersSend(TransitionNotificationEvent{FromID: facts.FromID, Trigger: facts.Trigger, PromptKey: facts.PromptKey}) {
 		// One bus frame per turn, as the noise rule gave before: a repeat
 		// sighting publishes only when the child was seen to run again.
 		seen := TurnJournalEntry{UUID: facts.UUID, TextHash: facts.TextHash, Status: to}
-		repeat := d.lastSelfTurn[inst.ID] == seen
+		last := d.lastSelfTurn[inst.ID]
+		repeat := last.UUID == seen.UUID && last.TextHash == seen.TextHash && last.Status == seen.Status
 		if d.lastSelfTurn == nil {
 			d.lastSelfTurn = map[string]TurnJournalEntry{}
 		}
@@ -287,6 +306,10 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		Text:     text,
 		Question: facts.Question,
 		FromID:   facts.FromID,
+		// The turn consumer's identity and extra senders (remote export).
+		PromptKey: facts.PromptKey,
+		ExtraFrom: facts.ExtraFrom,
+		Note:      facts.Note,
 	}
 	if facts.HasDone {
 		entry.DoneStatus = facts.Done.Status
@@ -328,7 +351,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	// turn may reply to that sender again.
 	if carried != nil {
 		clearHeldSend(inst.ID)
-	} else if facts.Trigger == TurnTriggerSend {
+	} else if !consumed && facts.Trigger == TurnTriggerSend {
 		// Matched by turn, or by sender: a poll can remember the send while
 		// its turn is still writing, so the stored uuid may be an earlier
 		// assistant record of this same turn.

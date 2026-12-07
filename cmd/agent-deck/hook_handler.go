@@ -65,6 +65,8 @@ type hookPayload struct {
 	TurnID               json.RawMessage `json:"turn_id"`                // Codex hooks only; Claude's Stop has none
 	LastAssistantMessage json.RawMessage `json:"last_assistant_message"` // Claude Stop
 	Prompt               json.RawMessage `json:"prompt"`                 // Claude UserPromptSubmit, pi before_agent_start
+	PromptID             json.RawMessage `json:"prompt_id"`              // Claude: the same on a prompt, its Stops and StopFailure
+	Error                json.RawMessage `json:"error"`                  // Claude StopFailure
 	Settles              json.RawMessage `json:"settles"`                // pi: the capability bit, sent with run_id by a v4+ extension (agent_settled itself is v3+)
 	RunID                json.RawMessage `json:"run_id"`                 // pi: the run token minted at agent_start
 	ToolName             json.RawMessage `json:"tool_name"`              // PermissionRequest / PreToolUse
@@ -561,6 +563,10 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 		return
 	}
 
+	// The turn consumer's edges (turn spool): before the project-dir check
+	// below, so a turn that ends after its worktree moved still ends.
+	turnProc := spoolTurnFromHook(instanceID, payload)
+
 	// Issue #1233: gracefully degrade when the session's working directory
 	// (PROJECT_DIR / cwd) has been renamed or removed out from under a running
 	// session — e.g. a git worktree renamed while the session is live. Rather
@@ -778,12 +784,16 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 					_, err := fmt.Println(string(out))
 					printed = err == nil
 				}
+				if printed {
+					spoolTurnStopBlocked(instanceID, payload, turnProc)
+				}
 			}
 			dl.Done(printed)
 			return
 		}
 		if dec, blocked, derr := session.DrainForStopHook(instanceID, resolveStopHookActive(payload)); derr == nil && blocked {
 			stopBlocked = true
+			spoolTurnStopBlocked(instanceID, payload, turnProc)
 			if out, mErr := json.Marshal(dec); mErr == nil {
 				fmt.Println(string(out))
 				// A Stop-hook block buys the parent another turn: a machine

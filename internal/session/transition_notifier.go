@@ -138,6 +138,18 @@ type TransitionNotificationEvent struct {
 	Question bool   `json:"question,omitempty"`
 	Seq      int64  `json:"seq,omitempty"`
 	FromID   string `json:"from_id,omitempty"`
+	// PromptKey is the turn consumer's identity for a hooked Claude turn
+	// (turn_consumer.go): the prompt's id and its continuation number. Its
+	// records carry LastOutputHash PromptKeySignal(PromptKey).
+	PromptKey string `json:"prompt_key,omitempty"`
+	// ExtraFrom are further senders this record answers besides FromID: an
+	// owed sender of earlier background work, a message absorbed into the
+	// running turn. Each gets a reply copy.
+	ExtraFrom []string `json:"extra_from,omitempty"`
+	// Note marks a record that is not the turn's reply but a note about it
+	// (TurnNote*): a permission prompt, an error on screen, a send that
+	// started no turn, a follow-up of an earlier reply.
+	Note string `json:"note,omitempty"`
 	// TurnTextInterim marks a record built while the turn's final text was
 	// not in the transcript yet (a tool call or result newer than Text,
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
@@ -186,6 +198,11 @@ type transitionNotifyState struct {
 }
 
 type TransitionNotifier struct {
+	// replyFailures holds the turn consumer's reply copies that failed to
+	// commit, per child, until the consumer takes them for a retry.
+	replyFailMu   sync.Mutex
+	replyFailures map[string][]FailedReply
+
 	statePath  string
 	logPath    string
 	missedPath string
