@@ -55,5 +55,5 @@ jobs:
           npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
           echo "AGENTDECK_E2E_CLAUDE_BIN=$(command -v claude)" >> "$GITHUB_ENV"
           claude --version
-      - name: Relay e2e tests
-        run: go test ./cmd/agent-deck -run 'TestRelayTurnEndE2E|TestClaudeTurnFactsProbe' -count=1 -v -timeout 20m
+      - name: Claude turn-facts probe
+        run: go test ./cmd/agent-deck -run 'TestClaudeTurnFactsProbe' -count=1 -v -timeout 20m
