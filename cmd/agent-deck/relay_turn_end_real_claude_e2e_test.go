@@ -497,14 +497,14 @@ func TestRelayTurnEndE2E_ForeignBlockedStop(t *testing.T) {
 func TestRelayTurnEndE2E_EscThenNextPrompt(t *testing.T) {
 	e := newRelayEnv(t)
 	part := "PART-SLOW"
-	e.model.setCommand(part, "sleep 300")
+	e.model.setCommand(part, "timeout 300 tail -f /dev/null")
 	sender := e.addSender()
 	child := e.add("worker", "claude", e.project("child", true, false), true)
 	e.diagnoseOnFailure(sender, child)
 	e.pass()
 	e.send(sender, child, part+": land the release branch")
 	e.waitPaneOf(child, "the interim text", 60*time.Second, func(p string) bool { return strings.Contains(p, "INTERIM") })
-	time.Sleep(2 * time.Second) // let the Bash call start
+	time.Sleep(2 * time.Second) // let the Bash call start (Claude Code refuses a bare long sleep)
 	e.keys(child, "Escape")
 	e.waitPaneOf(child, "the interrupt", 30*time.Second, func(p string) bool { return strings.Contains(strings.ToLower(p), "interrupted") })
 	e.pass()
@@ -522,7 +522,7 @@ func TestRelayTurnEndE2E_EscThenNextPrompt(t *testing.T) {
 func TestRelayTurnEndE2E_ClaudeKilledMidTurn(t *testing.T) {
 	e := newRelayEnv(t)
 	part := "PART-SLOW"
-	e.model.setCommand(part, "sleep 300")
+	e.model.setCommand(part, "timeout 300 tail -f /dev/null")
 	sender := e.addSender()
 	child := e.add("worker", "claude", e.project("child", true, false), true)
 	e.diagnoseOnFailure(sender, child)
