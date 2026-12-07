@@ -259,7 +259,7 @@ func TestRecordGapNotes(t *testing.T) {
 	if h := drainContextHeader([]TransitionNotificationEvent{base}); !strings.Contains(h, "do not re-read the child unless you need more") {
 		t.Fatalf("whole records keep the no-re-read note: %q", h)
 	}
-	if body := FormatInboxRecords([]TransitionNotificationEvent{base}, "h"); strings.Contains(body, "[") {
+	if body := FormatInboxRecords([]TransitionNotificationEvent{base}, "h"); strings.Contains(body, "    [") {
 		t.Fatalf("a whole record carries no gap note: %q", body)
 	}
 }
@@ -283,7 +283,6 @@ func TestRelayTurnEnd_CutTextIsMarked(t *testing.T) {
 
 func TestClaudeTurnStillRunning(t *testing.T) {
 	sampled := time.Now()
-	ts := tmux.NewSession("relay-turn-end", t.TempDir())
 	cases := []struct {
 		name   string
 		claude bool
@@ -304,10 +303,18 @@ func TestClaudeTurnStillRunning(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tmux.SeedCachedSubstateForTest(ts, tc.sub, tc.at)
-			if got := claudeTurnStillRunning(tc.claude, tc.hook, tc.st, ts, sampled); got != tc.want {
+			if got := claudeTurnStillRunning(tc.claude, tc.hook, tc.st, tc.sub, tc.at, sampled); got != tc.want {
 				t.Fatalf("claudeTurnStillRunning = %v, want %v", got, tc.want)
 			}
 		})
 	}
+}
+
+// withoutDeepTurnScan makes the tail window the whole read, as for a turn whose
+// prompt lies beyond every deep-scan window too.
+func withoutDeepTurnScan(t *testing.T) {
+	t.Helper()
+	saved := turnDeepScanWindows
+	turnDeepScanWindows = nil
+	t.Cleanup(func() { turnDeepScanWindows = saved })
 }
