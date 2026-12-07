@@ -58,4 +58,5 @@ jobs:
       - name: Turn consumer unit tests
         run: go test ./internal/session ./cmd/agent-deck -run 'TestTurnConsumer|TestTurnSpool|TestClaudeProc|TestHookTurnSpool' -count=1 -v
       - name: Relay e2e tests
+        if: ${{ !cancelled() }}
         run: go test ./cmd/agent-deck -run 'TestRelayTurnEndE2E|TestClaudeTurnFactsProbe' -count=1 -v -timeout 20m

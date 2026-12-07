@@ -115,18 +115,22 @@ type consumerTurn struct {
 	SessionID  string     `json:"session_id,omitempty"`
 	Transcript string     `json:"transcript,omitempty"`
 	Proc       ClaudeProc `json:"proc"`
-	Hooked     bool       `json:"hooked,omitempty"`
-	Prompt     string     `json:"prompt,omitempty"`
-	Sender     string     `json:"sender,omitempty"`
-	Senders    []string   `json:"senders,omitempty"`
-	OpenedAt   time.Time  `json:"opened_at"`
-	SP         int64      `json:"sp"`
-	Rec        bool       `json:"rec,omitempty"`
-	RecUUID    string     `json:"rec_uuid,omitempty"`
-	Trigger    string     `json:"trigger,omitempty"`
-	TypedCmd   bool       `json:"typed_cmd,omitempty"`
-	Feedback   int        `json:"feedback,omitempty"`
-	FollowSeq  int        `json:"follow_seq,omitempty"`
+	// PanePID is the pane's root process when the turn was first checked:
+	// another one later means the pane was respawned (a restart) and the
+	// turn's process with it.
+	PanePID   int       `json:"pane_pid,omitempty"`
+	Hooked    bool      `json:"hooked,omitempty"`
+	Prompt    string    `json:"prompt,omitempty"`
+	Sender    string    `json:"sender,omitempty"`
+	Senders   []string  `json:"senders,omitempty"`
+	OpenedAt  time.Time `json:"opened_at"`
+	SP        int64     `json:"sp"`
+	Rec       bool      `json:"rec,omitempty"`
+	RecUUID   string    `json:"rec_uuid,omitempty"`
+	Trigger   string    `json:"trigger,omitempty"`
+	TypedCmd  bool      `json:"typed_cmd,omitempty"`
+	Feedback  int       `json:"feedback,omitempty"`
+	FollowSeq int       `json:"follow_seq,omitempty"`
 	// Continuation: our own Stop block ended this turn for its senders; what
 	// runs on is an inbox turn for the parent.
 	Continuation bool           `json:"continuation,omitempty"`
@@ -292,6 +296,10 @@ type childTurnPass struct {
 	pane     map[int]bool
 	paneRead bool
 	paneOK   bool
+	// panePIDVal is the pane's root process (panePIDRead once read).
+	panePIDRead bool
+	panePIDVal  int
+	panePIDErr  error
 	// deferred holds Stops of a turn already recorded: whether one is a
 	// follow-up (a feedback record reopened the turn) or a late Stop is only
 	// known after the transcript read.
@@ -384,12 +392,21 @@ func (p *childTurnPass) turnOfSession(sessionID string) bool {
 	return false
 }
 
+// panePID is the pane's root process, read once per pass.
+func (p *childTurnPass) panePID() (int, error) {
+	if !p.panePIDRead {
+		p.panePIDRead = true
+		p.panePIDVal, p.panePIDErr = turnPanePID(p.inst)
+	}
+	return p.panePIDVal, p.panePIDErr
+}
+
 func (p *childTurnPass) paneClaude(configDir string) (map[int]bool, bool) {
 	if p.paneRead {
 		return p.pane, p.paneOK
 	}
 	p.paneRead = true
-	pid, err := turnPanePID(p.inst)
+	pid, err := p.panePID()
 	if err != nil {
 		if errors.Is(err, tmux.ErrPaneTargetGone) {
 			p.pane, p.paneOK = map[int]bool{}, true
@@ -959,7 +976,9 @@ func lastTextNote(what, text string) string {
 }
 
 // processGone applies rule (a): the turn's Claude process is gone (a usable
-// PID), or no Claude process is left in the pane's process tree.
+// PID), the pane is gone or was respawned, or no Claude process is left in
+// the pane's process tree. The last needs a Claude that records its PID (the
+// hook found its record): without one the tree cannot tell a live Claude.
 func (p *childTurnPass) processGone(t *consumerTurn) bool {
 	if t.Proc.Usable() {
 		return t.Proc.Liveness() == claudeProcGone
@@ -968,6 +987,20 @@ func (p *childTurnPass) processGone(t *consumerTurn) bool {
 		return false
 	}
 	p.st.PaneAt = p.now
+	root, err := p.panePID()
+	switch {
+	case errors.Is(err, tmux.ErrPaneTargetGone):
+		return true
+	case err != nil:
+		return false
+	case t.PanePID == 0:
+		t.PanePID = root
+	case t.PanePID != root:
+		return true
+	}
+	if t.Proc.PID == 0 {
+		return false
+	}
 	own, ok := p.paneClaude(t.Proc.ConfigDir)
 	return ok && len(own) == 0
 }

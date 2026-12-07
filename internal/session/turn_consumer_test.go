@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/procowner"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // Turn consumer tests: a hooked Claude child's spool entries and transcript,
@@ -35,6 +36,9 @@ func newTCFixture(t *testing.T) *tcFixture {
 			b, _ := json.MarshalIndent(loadTurnConsumerState("default", f.child.ID), "", " ")
 			t.Logf("consumer state: %s", b)
 			t.Logf("parent inbox: %+v", f.inboxRecords(t))
+			sc, ok := transcriptBackgroundScanFor(f.child)
+			work, _ := mergeBackgroundWork(tmux.BackgroundWork{}, sc, ok, time.Time{}, f.now)
+			t.Logf("background scan ok=%v %+v; work %+v in flight %v", ok, sc, work, work.InFlight())
 		}
 	})
 	return f
@@ -555,12 +559,37 @@ func TestTurnConsumer_PaneRuleClosesTurn(t *testing.T) {
 	f := newTCFixture(t)
 	withProber(t, procowner.ProcInfo{PID: 100, PPID: 1, StartID: "s"})
 	turnPanePID = func(*Instance) (int, error) { return 100, nil }
-	f.prompt(t, "p1", "go")
+	// The hook found the Claude's PID record, but the PID is from another
+	// namespace: only the pane can tell.
+	f.spool(t, TurnKindPrompt, "p1", func(e *TurnSpoolEntry) {
+		e.Prompt, e.Proc = "go", ClaudeProc{PID: 4242, Domain: "linux:elsewhere:pid:[1]"}
+	})
 	f.appendTurn(t, tcPrompt("u1", "p1", "go"), fxAssistantText("a1", "half way"))
 	f.pass("waiting")
 	got := f.parentTexts(t)
 	if len(got) != 1 || !strings.HasPrefix(got[0], "the Claude process ended mid-turn") {
 		t.Fatalf("parent = %q, want the process-ended record", got)
+	}
+}
+
+// A Claude that writes no PID record (the hook found none) is never judged
+// gone by the pane's tree; a respawned pane (a restart) still ends its turn.
+func TestTurnConsumer_PaneRespawnClosesTurnWithoutPIDRecords(t *testing.T) {
+	f := newTCFixture(t)
+	withProber(t, procowner.ProcInfo{PID: 100, PPID: 1, StartID: "s"}, procowner.ProcInfo{PID: 101, PPID: 1, StartID: "s"})
+	turnPanePID = func(*Instance) (int, error) { return 100, nil }
+	f.prompt(t, "p1", "go")
+	f.appendTurn(t, tcPrompt("u1", "p1", "go"), fxAssistantText("a1", "half way"))
+	f.pass("running")
+	f.wait(time.Minute)
+	f.pass("running")
+	eqTexts(t, "with the same pane and no PID records", f.parentTexts(t))
+	turnPanePID = func(*Instance) (int, error) { return 101, nil }
+	f.wait(time.Minute)
+	f.pass("waiting")
+	got := f.parentTexts(t)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "the Claude process ended mid-turn") {
+		t.Fatalf("parent = %q, want the process-ended record after the respawn", got)
 	}
 }
 
