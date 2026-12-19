@@ -565,9 +565,9 @@ func TestIssue2900_CodexHookStampedAfterForeignThreadAndUnreadable(t *testing.T)
 	t.Run("unreadable_hook_file_not_absorbed", func(t *testing.T) {
 		f := newCodexTurnFixture(t, "codex")
 		now := time.Now()
-		// Decide a run under a run signal (no hook file yet).
-		f.pass(t, "running", now)
-		f.pass(t, "waiting", now.Add(time.Second))
+		// Decide a run under a run signal after the composer settle delay.
+		f.pass(t, "running", now.Add(-codexTurnFallbackAfter-time.Second))
+		f.pass(t, "waiting", now)
 		if got := f.records(t); got != 1 {
 			t.Fatalf("initial run records = %d, want 1", got)
 		}

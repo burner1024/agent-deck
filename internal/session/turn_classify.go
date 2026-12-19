@@ -230,7 +230,7 @@ func isTurnInterrupt(rec transcriptTurnRecord) bool {
 // same as a record already made mid-turn, and the interrupt is news.
 func (f TurnFacts) Signal() string {
 	switch {
-	case f.Interrupted && f.TailUUID != "":
+	case f.TailUUID != "" && (f.Interrupted || (f.FinalTextPending && f.UUID == "")):
 		return "turn:" + f.TailUUID
 	case f.UUID != "":
 		return "turn:" + f.UUID
@@ -583,7 +583,9 @@ func attentionClass(status string) string {
 // printing the same line). A NEW turn a human or a send started is never
 // noise, even when the child answers with the same words: the answer is news.
 func ClassifyTurnTier(facts TurnFacts, status string, prev *TurnJournalEntry) string {
-	if !facts.HasDone && normalizeStatusString(status) != string(StatusError) && (facts.Blank || comms.IsBlankText(facts.Text)) {
+	textlessTurn := facts.TailUUID != "" && (facts.FinalTextPending || facts.Interrupted)
+	if !facts.HasDone && normalizeStatusString(status) != string(StatusError) &&
+		(facts.Blank || (comms.IsBlankText(facts.Text) && !textlessTurn)) {
 		return TurnTierNoise
 	}
 	if prev != nil && attentionClass(prev.Status) == attentionClass(status) &&

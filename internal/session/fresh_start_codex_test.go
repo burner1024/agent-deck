@@ -11,7 +11,7 @@ func TestFreshStartCodexEmbeddedKickoffToken(t *testing.T) {
 	installCodexNotify(t)
 	inst := NewInstanceWithTool("fresh-codex", home, "codex")
 	inst.Command = "codex"
-	inst.Wrapper = "{command} --dangerously-bypass-approvals-and-sandbox"
+	inst.Wrapper = "{command}"
 	command, embedded := inst.buildCodexCommandWithPrompt(inst.Command, "reply pong")
 	if !embedded || !strings.HasSuffix(command, " 'reply pong'") {
 		t.Fatalf("kickoff was not embedded: %q, %v", command, embedded)
@@ -29,7 +29,7 @@ func TestFreshStartCodexEmbeddedKickoffBoot(t *testing.T) {
 	st.substate = string(SubstateIdleAtEmptyPrompt)
 	f.child.Tool = "codex"
 	f.child.Command = "codex"
-	f.child.Wrapper = "{command} --dangerously-bypass-approvals-and-sandbox"
+	f.child.Wrapper = "{command}"
 	f.child.ClaudeSessionID = ""
 	_, embedded := f.child.buildCodexCommandWithPrompt(f.child.Command, "reply pong")
 	if !embedded {

@@ -196,6 +196,8 @@ func TestIssue3414_Property_DetectedAtInvariantOnUnchangedPoll(t *testing.T) {
 	const sid2 = "bbbbbbbb-2222-4222-8222-222222222222"
 
 	inst.Tool = "codex"
+	ownedCodexRollout(t, inst, sid1)
+	ownedCodexRollout(t, inst, sid2)
 	inst.CodexSessionID = sid1
 	inst.CodexDetectedAt = initialDetected
 	if err := inst.GetTmuxSession().SetEnvironment("CODEX_SESSION_ID", sid1); err != nil {

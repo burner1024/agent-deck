@@ -158,6 +158,10 @@ command = "proxy"
 			cmd = uuid.ReplaceAllString(cmd, "<NEW>")
 			// The sandboxed identity text names the container's host.
 			cmd = host.ReplaceAllString(cmd, "- host: <HOST>")
+			// The fork stamps the owning tool on launch and in the
+			// account environment. The corpus compares the launched command.
+			cmd = strings.ReplaceAll(cmd, "export AGENTDECK_TOOL="+tc.tool+" && ", "")
+			cmd = strings.ReplaceAll(cmd, "export AGENTDECK_TOOL="+tc.tool+"; ", "")
 			// Two fixed preludes every case shares, shortened losslessly.
 			cmd = strings.ReplaceAll(cmd, "export COLORFGBG='15;0' && unset TELEGRAM_STATE_DIR TELEGRAM_BOT_TOKEN && unset CLAUDE_JOB_DIR && ", "<ENV>")
 			return strings.ReplaceAll(cmd, "export AGENTDECK_PROFILE=default; export AGENTDECK_RESOLVED_CONFIG_DIR=<HOME>/.claude; export AGENTDECK_RESOLVED_GROUP=<GROUP>; export AGENTDECK_RESOLVED_SOURCE=default; ", "<EXPORTS>")
