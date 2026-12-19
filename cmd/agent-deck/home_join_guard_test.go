@@ -49,7 +49,7 @@ func TestCLIHomeDerivedToolPathsRefuseTheRealHome(t *testing.T) {
 		name, wantKind string
 		fn             func()
 	}{
-		{"claudeConfigDirForHook", "Claude config dir (~/.claude)", func() { claudeConfigDirForHook() }},
+		{"claudeRecordsDirs", "Claude config dir (~/.claude)", func() { claudeRecordsDirs() }},
 		{"claudeLoggedIn default dir", "Claude root config (~/.claude.json)", func() { claudeLoggedIn("") }},
 		{"loginFacts codex", "Codex home (~/.codex)", func() { loginFacts("codex", nil) }},
 		{"loginFacts opencode", "XDG data dir (~/.local/share)", func() { loginFacts("opencode", nil) }},

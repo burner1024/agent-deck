@@ -1,10 +1,5 @@
 package send
 
-// Moved from internal/send/outcome.go.
-//
-// BodyArrived reports whether a new copy of the body has been observed.
-func (o *Observer) BodyArrived() bool { return o.ev.BodyArrived }
-
 // Moved from internal/send/typedcheck.go.
 //
 // ProbeComposerBeforeSend reads one pane capture taken immediately before an
