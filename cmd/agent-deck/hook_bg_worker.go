@@ -36,17 +36,6 @@ func (p claudeHookProcess) backgroundWorker() bool {
 	return strings.TrimSpace(os.Getenv("CLAUDE_JOB_DIR")) != ""
 }
 
-// nearestClaudeAncestorKind walks up from pid (at most
-// maxBgWorkerAncestorHops processes) and returns the kind recorded in the first
-// ~/.claude/sessions/<pid>.json that carries one.
-func nearestClaudeAncestorKind(pid int) (string, bool) {
-	p := inspectClaudeProcessFrom(pid)
-	if !p.Found || p.Rec.Kind == "" {
-		return "", false
-	}
-	return p.Rec.Kind, true
-}
-
 func (p claudeHookProcess) parkingInstance() (string, string) {
 	jobID := p.Rec.JobID
 	if !p.Found || p.Rec.Kind == "" {

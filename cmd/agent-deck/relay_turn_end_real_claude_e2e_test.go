@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -218,9 +219,11 @@ func (e *relayEnv) cliRelayEnv(extra []string, args ...string) string {
 	e.t.Helper()
 	cmd := exec.Command(e.bin, append([]string{"-p", relayE2EProfile}, args...)...)
 	cmd.Env = append(append([]string{}, e.env...), extra...)
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		e.t.Fatalf("agent-deck %s: %v\n%s", strings.Join(args, " "), err, out)
+		e.t.Fatalf("agent-deck %s: %v\n%s%s", strings.Join(args, " "), err, out, stderr.String())
 	}
 	return string(out)
 }

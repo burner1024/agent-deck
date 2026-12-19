@@ -229,12 +229,6 @@ var inspectClaudeHookProcess = func() claudeHookProcess {
 		hookSpawnEnv{claudePID: os.Getenv("CLAUDE_PID"), projectDir: pd, hasPD: hasPD})
 }
 
-// inspectClaudeProcessFrom walks up from pid for the background-worker
-// record only (no ownership decision).
-func inspectClaudeProcessFrom(pid int) claudeHookProcess {
-	return inspectHookAgents(pid, "", hookSpawnEnv{})
-}
-
 // claudeRecordsDirs lists the sessions dirs of every Claude config dir: the
 // hook's CLAUDE_CONFIG_DIR, the profile's configured one, ~/.claude and its
 // ~/.claude-* siblings (one per account). Each process of the walk adds the
