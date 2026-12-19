@@ -127,6 +127,64 @@ func codexRunSignal(childID string, runStart time.Time) string {
 	return fmt.Sprintf("codex-run:%s:%d", childID, runStart.UnixNano())
 }
 
+// codexWaitingForTurnEnd keeps pane-only waiting and idle edges pending while work
+// continues. A stale hook cannot prove completion; an idle composer can, so
+// a dropped notify still reaches the run fallback instead of losing the turn.
+// One idle frame proves nothing: the status that flipped read the same pane,
+// so a working pane misread for a pass or two would pass the probe too. The
+// edge waits until the child has been off running for the fallback delay.
+func (d *TransitionDaemon) codexWaitingForTurnEnd(profile string, inst *Instance, event TransitionNotificationEvent, freshStartJudged bool) bool {
+	to := normalizeStatusString(event.ToStatus)
+	if !IsCodexCompatible(inst.Tool) || (to != string(StatusWaiting) && to != string(StatusIdle)) ||
+		event.Substate == string(SubstateInteractiveMenu) || event.Substate == string(SubstateProcessExited) {
+		return false
+	}
+	hook := strings.TrimSpace(event.LastOutputHash)
+	stale := hook == ""
+	tr := d.codexTrack(profile, inst.ID, false)
+	if tr != nil {
+		stale = stale || hook == tr.decidedHook || hook == tr.absorbedHook
+	}
+	if d.notifier != nil {
+		_, last, ok := d.notifier.lastNotifiedTurn(inst.ID)
+		stale = stale || (ok && last == hook) || d.codexRunRecordCovers(inst, event.ToStatus)
+	}
+	if !stale {
+		return false
+	}
+	// The first poll can see the empty composer before the kickoff starts.
+	// Its synthetic running origin has no lastRunning sample to settle from.
+	// A fresh-start token already distinguishes boot from a changed
+	// turn identity or an expired kickoff, even without a completion hash.
+	var since time.Time
+	if tr != nil && tr.epoch > 0 {
+		since = tr.lastRunning
+	} else if !freshStartJudged {
+		since = inst.CreatedAt
+	}
+	if event.Timestamp.Sub(since) < d.codexTurnSettleAfter() {
+		return true
+	}
+	// Idle can mean the process is gone and will never draw a composer.
+	if to == string(StatusIdle) {
+		return false
+	}
+	probe := d.codexComposerIdle
+	if probe == nil {
+		probe = codexPaneAtComposer
+	}
+	return !probe(inst)
+}
+
+// codexTurnSettleAfter is how long a Codex child must have been off running
+// before a turn end without fresh hook evidence is recorded.
+func (d *TransitionDaemon) codexTurnSettleAfter() time.Duration {
+	if d.codexFallbackAfter > 0 {
+		return d.codexFallbackAfter
+	}
+	return codexTurnFallbackAfter
+}
+
 // codexTurnGate applies the run rules above to a Codex record about to go to
 // the notifier. absorb reports a late hook completion of a run already
 // decided under a run signal; the caller drops it. Otherwise event's signal
@@ -244,10 +302,7 @@ func (d *TransitionDaemon) emitCodexTurnFallbacks(profile string, byID map[strin
 	if !notifyEnabled || d.codexTurns == nil {
 		return
 	}
-	after := d.codexFallbackAfter
-	if after <= 0 {
-		after = codexTurnFallbackAfter
-	}
+	after := d.codexTurnSettleAfter()
 	for id, tr := range d.codexTurns[profile] {
 		if tr.epoch == 0 || tr.decidedEpoch == tr.epoch || tr.running ||
 			now.Sub(tr.lastRunning) < after {

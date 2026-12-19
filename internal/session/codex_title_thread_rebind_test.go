@@ -19,14 +19,14 @@ import (
 // seedCodex155Rollout writes the head of a real Codex 0.155.1 rollout: a
 // session_meta whose session_id and id are the thread id, then one completed
 // turn.
-func seedCodex155Rollout(t *testing.T, codexHome, sid, turnID string) {
+func seedCodex155Rollout(t *testing.T, inst *Instance, codexHome, sid, turnID string) {
 	t.Helper()
 	dir := filepath.Join(codexHome, "sessions", "2026", "09", "23")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	lines := []string{
-		`{"timestamp":"2026-09-23T03:13:42.876Z","type":"session_meta","payload":{"session_id":"` + sid + `","id":"` + sid + `","cwd":"/tmp/sb-codex","originator":"codex-tui","cli_version":"0.155.1","source":"cli","thread_source":"user","history_mode":"paginated"}}`,
+		`{"timestamp":"2026-09-23T03:13:42.876Z","type":"session_meta","payload":{"session_id":"` + sid + `","id":"` + sid + `","cwd":"` + inst.ProjectPath + `","developer_instructions":"- session id: ` + inst.ID + `","originator":"codex-tui","cli_version":"0.155.1","source":"cli","thread_source":"user","history_mode":"paginated"}}`,
 		`{"timestamp":"2026-09-23T03:14:09.177Z","type":"event_msg","payload":{"type":"task_started","turn_id":"` + turnID + `"}}`,
 		`{"timestamp":"2026-09-23T03:14:09.180Z","type":"turn_context","payload":{"turn_id":"` + turnID + `","root_turn_id":"` + turnID + `"}}`,
 		`{"timestamp":"2026-09-23T03:14:11.585Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"` + turnID + `","last_agent_message":"pong"}}`,
@@ -50,7 +50,7 @@ func TestCodexHookRebind_TitleThreadAfterMainKeepsMain(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID := uniqueSID(t)
 	titleSID := uniqueSID(t) // ephemeral: no rollout, ever
-	seedCodex155Rollout(t, codexHome, mainSID, uniqueSID(t))
+	seedCodex155Rollout(t, inst, codexHome, mainSID, uniqueSID(t))
 
 	codexTurnComplete(inst, mainSID)
 	codexTurnComplete(inst, titleSID)
@@ -67,7 +67,7 @@ func TestCodexHookRebind_TitleThreadBeforeMainBindsMain(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID := uniqueSID(t)
 	titleSID := uniqueSID(t)
-	seedCodex155Rollout(t, codexHome, mainSID, uniqueSID(t))
+	seedCodex155Rollout(t, inst, codexHome, mainSID, uniqueSID(t))
 
 	codexTurnComplete(inst, titleSID)
 	if inst.CodexSessionID != "" {
@@ -174,7 +174,7 @@ func TestCodexHookRebind_TitleThreadMidTurnKeepsRunningStatus(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID, titleSID := uniqueSID(t), uniqueSID(t)
 	mainTurn := uniqueSID(t)
-	seedCodex155Rollout(t, codexHome, mainSID, mainTurn)
+	seedCodex155Rollout(t, inst, codexHome, mainSID, mainTurn)
 	inst.CodexSessionID = mainSID
 
 	mainGen := mainSID + ":" + mainTurn

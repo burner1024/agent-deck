@@ -143,6 +143,18 @@ type TransitionNotificationEvent struct {
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
 	// that uuid never withdraws the record.
 	TurnTextInterim bool `json:"turn_text_interim,omitempty"`
+	// TurnInterrupted marks a turn interrupted (Esc) before its final reply:
+	// Text, if any, is the last text it wrote.
+	TurnInterrupted bool `json:"turn_interrupted,omitempty"`
+	// TextCut marks Text as shortened (the [inbox] max_text_bytes cap or the
+	// hard ceiling); TextFullBytes is the length of the text it was cut from.
+	// A reader gets the rest from `agent-deck session output <child>`.
+	TextCut       bool `json:"text_cut,omitempty"`
+	TextFullBytes int  `json:"text_full_bytes,omitempty"`
+	// SupersedesTurn names the interim record of the same turn (its TurnUUID)
+	// this record replaces: the turn's end follows a record built mid-turn,
+	// and a still-pending copy of that record is dropped from the inbox.
+	SupersedesTurn string `json:"supersedes_turn,omitempty"`
 
 	// OverflowTurns marks the child's overflow digest record (issue #2481
 	// item 7): once the parent holds maxPendingTurnsPerChild undrained turns
@@ -589,7 +601,13 @@ func (n *TransitionNotifier) isDuplicate(event TransitionNotificationEvent) bool
 	// a run it saw start after the child's last decided turn, so a record
 	// without a signal before it is an earlier turn, never this one.
 	// A verified Codex send also proves the first reply after a signal-less boot.
-	distinctRun := strings.HasPrefix(event.LastOutputHash, "pi-run:") || strings.HasPrefix(event.LastOutputHash, "codex-run:") ||
+	// The same proof applies to an observed OpenCode run without SSE.
+	// A classified reply UUID also identifies a completed turn. An earlier
+	// boot with no transcript has no signal to compare against it; the legacy
+	// window must not discard the first reply and then journal it as delivered.
+	identifiedReply := event.TurnUUID != "" && event.LastOutputHash == "turn:"+event.TurnUUID
+	distinctRun := identifiedReply || strings.HasPrefix(event.LastOutputHash, "opencode-run:") ||
+		strings.HasPrefix(event.LastOutputHash, "pi-run:") || strings.HasPrefix(event.LastOutputHash, "codex-run:") ||
 		(eventAnswersSend(event) && strings.HasPrefix(event.LastOutputHash, "codex-"))
 	if (event.LastOutputHash == "" || record.OutputHash == "") && !(record.OutputHash == "" && distinctRun) &&
 		record.From == event.FromStatus && record.To == event.ToStatus && elapsed <= shortWindowDedupSeconds {
@@ -664,9 +682,15 @@ func transitionEventOutputHash(inst *Instance) string {
 
 // transitionContentSignal returns a stable signal for the child's logical turn.
 // Claude uses the append-only transcript size; Codex uses its persisted hook
-// generation or sequence. Returns "" when neither source is available, which
+// generation or sequence; OpenCode uses its persisted SSE turn identity.
+// Returns "" when none of these sources is available, which
 // routes the caller to the legacy 90-second window.
 func transitionContentSignal(inst *Instance) string {
+	if inst.Tool == "opencode" && !inst.notLocal() && !inst.hasEffectiveWrapper() {
+		if obs := readOpenCodeTurn(inst.ID); obs.CompletedID != "" {
+			return "opencode-turn:" + obs.CompletedID
+		}
+	}
 	if signal := codexTurnSignal(inst); signal != "" {
 		return signal
 	}

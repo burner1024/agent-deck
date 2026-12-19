@@ -72,8 +72,8 @@ func TestCodexAcceptanceGuardAcceptsFreshComposerThread(t *testing.T) {
 	if inst.CodexSessionID != thread || !guard.fence.available || guard.fence.priorTurnGeneration != "" {
 		t.Fatalf("unexpected fresh guard: id=%q fence=%#v", inst.CodexSessionID, guard.fence)
 	}
-	if persisted := persistedCodexIdentity(t, storage, inst.ID); persisted != thread {
-		t.Fatalf("persisted identity = %q, want %q", persisted, thread)
+	if persisted := persistedCodexIdentity(t, storage, inst.ID); persisted != "" {
+		t.Fatalf("writer lock persisted as %q", persisted)
 	}
 	if err := validateCodexAcceptanceFence(inst, guard.fence); err != nil {
 		t.Fatalf("fence before the first turn: %v", err)

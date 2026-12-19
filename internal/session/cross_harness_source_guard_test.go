@@ -47,7 +47,7 @@ func TestCrossHarnessSourceGuard_ManagedAndDependentSourcesRefuseWithoutSideEffe
 			snapshot := tc.configure(source)
 			_, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{
 				Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, SourceSnapshot: snapshot,
-			}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{}, SourceOwnership: &executorFakeSourceOwnership{snapshot: snapshot}})
+			}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t}, SourceOwnership: &executorFakeSourceOwnership{snapshot: snapshot}})
 			if err == nil || !strings.Contains(err.Error(), tc.code) {
 				t.Fatalf("guard error = %v, want refusal %q", err, tc.code)
 			}
@@ -65,7 +65,7 @@ func TestCrossHarnessSourceGuard_OrdinaryChildTransfersAndPreservesParent(t *tes
 	store := &executorFakeStore{targets: map[string]*Instance{}}
 	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{
 		Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, SourceSnapshot: &snapshot,
-	}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{}, SourceOwnership: &executorFakeSourceOwnership{snapshot: &snapshot}})
+	}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{t: t}, SourceOwnership: &executorFakeSourceOwnership{snapshot: &snapshot}})
 	if err != nil || result == nil || result.Target == nil {
 		t.Fatalf("ordinary child transfer = %#v, %v", result, err)
 	}
@@ -106,7 +106,7 @@ func TestCrossHarnessSourceGuard_RevalidatesBeforeStagingAndFinalCommit(t *testi
 			})
 			result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{
 				Target: SwitchPreviewTarget{Harness: "codex", Account: "work"},
-			}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{}, SourceOwnership: authority})
+			}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t}, SourceOwnership: authority})
 			if err == nil || !strings.Contains(err.Error(), "dependent-children") || lifecycle.calls != tc.wantLifecycle || len(store.targets) != tc.wantTargets || source.IsArchived() {
 				t.Fatalf("stale ownership state was not refused safely: result=%#v err=%v lifecycle=%d targets=%#v source=%#v", result, err, lifecycle.calls, store.targets, source)
 			}

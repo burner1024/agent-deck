@@ -149,7 +149,7 @@ func TestCodexHookRebind_RejectsGuardianReviewThread(t *testing.T) {
 
 	mainSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 
 	inst.CodexSessionID = mainSID
@@ -190,7 +190,7 @@ func TestCodexHookRebind_AllowsUserThread(t *testing.T) {
 	oldSID := uniqueSID(t)
 	newSID := uniqueSID(t)
 	seedCodexRolloutWithMeta(t, codexHome, oldSID, "", "", false)
-	seedCodexRolloutWithMeta(t, codexHome, newSID, "user", "", false)
+	ownedCodexRollout(t, inst, newSID)
 
 	inst.CodexSessionID = oldSID
 	inst.UpdateHookStatus(&HookStatus{
@@ -206,16 +206,13 @@ func TestCodexHookRebind_AllowsUserThread(t *testing.T) {
 	}
 }
 
-func TestCodexHookRebind_AllowsUnflushedCandidate(t *testing.T) {
+func TestCodexHookRebind_DefersUnflushedCandidate(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 
 	oldSID := uniqueSID(t)
 	seedCodexRolloutWithMeta(t, codexHome, oldSID, "", "", false)
 	newSID := uniqueSID(t) // no rollout on disk yet
 
-	// Only events that can precede the rollout keep the fail-open binding; a
-	// turn-end without a rollout is an ephemeral helper thread (see
-	// codex_title_thread_rebind_test.go).
 	inst.CodexSessionID = oldSID
 	inst.UpdateHookStatus(&HookStatus{
 		Status:    "waiting",
@@ -224,9 +221,8 @@ func TestCodexHookRebind_AllowsUnflushedCandidate(t *testing.T) {
 		UpdatedAt: time.Now(),
 	})
 
-	if inst.CodexSessionID != newSID {
-		t.Fatalf("candidate without a flushed rollout must bind (fail-open, "+
-			"pre-gate behavior): got %q, want %q", inst.CodexSessionID, newSID)
+	if inst.CodexSessionID != oldSID {
+		t.Fatalf("unverified rebind to %q", inst.CodexSessionID)
 	}
 }
 
@@ -235,7 +231,7 @@ func TestBuildCodexCommand_ForksFinalizedSubagentBinding(t *testing.T) {
 
 	mainSID := uniqueSID(t)
 	childSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, childSID, "subagent", mainSID, true)
 
 	inst.CodexSessionID = childSID
@@ -253,7 +249,7 @@ func TestBuildCodexCommand_ForksUnfinalizedSubagentBinding(t *testing.T) {
 
 	mainSID := uniqueSID(t)
 	childSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, childSID, "subagent", mainSID, false)
 
 	inst.CodexSessionID = childSID
@@ -267,10 +263,10 @@ func TestBuildCodexCommand_ForksUnfinalizedSubagentBinding(t *testing.T) {
 }
 
 func TestBuildCodexCommand_ResumesUserThreadBinding(t *testing.T) {
-	inst, codexHome := newCodexGateInstance(t)
+	inst, _ := newCodexGateInstance(t)
 
 	mainSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 
 	inst.CodexSessionID = mainSID
 	cmd := inst.buildCodexCommand("codex")
@@ -289,7 +285,7 @@ func TestBuildCodexCommand_ResumesGuardianReviewParent(t *testing.T) {
 
 	mainSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 	if err := db.SaveInstance(&statedb.InstanceRow{
 		ID: inst.ID, Title: inst.Title, ProjectPath: inst.ProjectPath,
@@ -320,7 +316,7 @@ func TestBuildCodexCommand_RepairsGuardianBindingInOwningDB(t *testing.T) {
 
 	mainSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 	if err := ownerDB.SaveInstance(&statedb.InstanceRow{
 		ID: inst.ID, Title: inst.Title, ProjectPath: inst.ProjectPath,
@@ -346,7 +342,7 @@ func TestBuildCodexCommand_ForksWhenGuardianRepairWriteFails(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 
 	dbPath := filepath.Join(t.TempDir(), "state.db")
@@ -401,7 +397,7 @@ func TestCodexBindingAfterShortLivedStorageCloses(t *testing.T) {
 			owner := newTestStorage(t)
 			_ = withTempGlobalStateDB(t) // A different profile must not receive the repair.
 			mainSID, oldSID := uniqueSID(t), uniqueSID(t)
-			seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+			ownedCodexRollout(t, inst, mainSID)
 			if recovery {
 				seedCodexRolloutWithMeta(t, codexHome, oldSID, "guardian_review", mainSID, true)
 			}
@@ -459,7 +455,7 @@ func TestBuildCodexCommand_DoesNotBypassReadOnlyOwningDB(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	owner := newTestStorage(t)
 	mainSID, guardianSID := uniqueSID(t), uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 	inst.CodexSessionID = guardianSID
 	if err := owner.Save([]*Instance{inst}); err != nil {
@@ -485,7 +481,7 @@ func TestBuildCodexCommand_ResumesGuardianReviewUserAncestor(t *testing.T) {
 	subagentSID := uniqueSID(t)
 	firstGuardianSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "user", "", false)
+	ownedCodexRollout(t, inst, mainSID)
 	seedCodexRolloutWithMeta(t, codexHome, subagentSID, "subagent", mainSID, false)
 	seedCodexRolloutWithMeta(t, codexHome, firstGuardianSID, "guardian_review", subagentSID, true)
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", firstGuardianSID, true)
@@ -503,7 +499,14 @@ func TestBuildCodexCommand_ResumesLegacyCLIParent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutWithMeta(t, codexHome, mainSID, "cli", "", false)
+	path := ownedCodexRollout(t, inst, mainSID)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), `"thread_source":"user"`, `"thread_source":"cli"`, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	seedCodexRolloutWithMeta(t, codexHome, guardianSID, "guardian_review", mainSID, true)
 
 	inst.CodexSessionID = guardianSID
@@ -588,7 +591,7 @@ func TestResolveCodexDetectionCandidateRejectsSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	userSID := uniqueSID(t)
 	subSID := uniqueSID(t)
-	seedCodexRolloutCwd(t, codexHome, userSID, "user", inst.ProjectPath)
+	ownedCodexRollout(t, inst, userSID)
 	seedCodexRolloutCwd(t, codexHome, subSID, "subagent", inst.ProjectPath)
 
 	if got := inst.resolveCodexDetectionCandidate(subSID, nil); got != userSID {
@@ -601,7 +604,7 @@ func TestResolveCodexDetectionCandidateRejectsGuardianReview(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	userSID := uniqueSID(t)
 	guardianSID := uniqueSID(t)
-	seedCodexRolloutCwd(t, codexHome, userSID, "user", inst.ProjectPath)
+	ownedCodexRollout(t, inst, userSID)
 	seedCodexRolloutCwd(t, codexHome, guardianSID, "guardian_review", inst.ProjectPath)
 
 	if got := inst.resolveCodexDetectionCandidate(guardianSID, nil); got != userSID {
@@ -613,7 +616,7 @@ func TestRejectedSubagentProbePreservesIncompleteResult(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	userSID := uniqueSID(t)
 	subSID := uniqueSID(t)
-	seedCodexRolloutCwd(t, codexHome, userSID, "user", inst.ProjectPath)
+	ownedCodexRollout(t, inst, userSID)
 	seedCodexRolloutCwd(t, codexHome, subSID, "subagent", inst.ProjectPath)
 	subPath := codexRolloutPathInHome(subSID, codexHome)
 
@@ -655,7 +658,7 @@ func TestUpdateCodexSession_DiskScan_PrefersUserOverSubagent(t *testing.T) {
 	subSID := uniqueSID(t)
 	// Both scoped to the instance's project; the subagent rollout is written
 	// last so a naive most-recent-wins scan would prefer it.
-	seedCodexRolloutCwd(t, codexHome, userSID, "user", inst.ProjectPath)
+	ownedCodexRollout(t, inst, userSID)
 	seedCodexRolloutCwd(t, codexHome, subSID, "subagent", inst.ProjectPath)
 
 	inst.UpdateCodexSession(nil)

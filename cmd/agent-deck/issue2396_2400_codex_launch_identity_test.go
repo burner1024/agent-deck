@@ -37,7 +37,8 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 			t.Fatal(err)
 		}
 	}
-	records := `{"timestamp":"2026-09-27T00:33:21Z","type":"session_meta","payload":{"session_id":"` + codexFirstTurnThread + `","id":"` + codexFirstTurnThread + `","cwd":"` + project + `","thread_source":"user"}}` + "\n" +
+	inst := session.NewInstanceWithTool("codex-first-turn", project, "codex")
+	records := `{"timestamp":"2026-09-27T00:33:21Z","type":"session_meta","payload":{"session_id":"` + codexFirstTurnThread + `","id":"` + codexFirstTurnThread + `","cwd":"` + project + `","thread_source":"user","developer_instructions":"- session id: ` + inst.ID + `"}}` + "\n" +
 		`{"timestamp":"2026-09-27T00:33:22Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-launch"}}` + "\n" +
 		`{"timestamp":"2026-09-27T00:33:30Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-launch","last_agent_message":"FIRST-TURN"}}` + "\n"
 	if err := os.WriteFile(rollout, []byte(records), 0o600); err != nil {
@@ -49,7 +50,6 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 		t.Fatal(err)
 	}
 
-	inst := session.NewInstanceWithTool("codex-first-turn", project, "codex")
 	inst.Status = session.StatusWaiting
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {

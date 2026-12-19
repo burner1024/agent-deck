@@ -56,8 +56,9 @@ func newTimelineFixture(t *testing.T, harness string, recall bool) *timelineFixt
 		inst.ClaudeSessionID = "conversation-1"
 		path = session.ClaudeTranscriptPathForInstance(inst)
 	case "codex":
-		inst.CodexSessionID = "thread-timeline"
-		path = filepath.Join(home, ".codex", "sessions", "2026", "11", "15", "rollout-2026-11-15T00-00-00-thread-timeline.jsonl")
+		inst.CodexSessionID = "019f0000-0000-7000-8000-000000000023"
+		header = fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q,"developer_instructions":%q}}`+"\n", inst.CodexSessionID, inst.ProjectPath, "- session id: "+inst.ID)
+		path = filepath.Join(home, ".codex", "sessions", "2026", "11", "15", "rollout-2026-11-15T00-00-00-"+inst.CodexSessionID+".jsonl")
 	case "pi":
 		inst.PiSessionID = "pi-timeline"
 		path = filepath.Join(home, ".pi", "agent-deck", inst.ID, "2026-11-15T00-00-00-000Z_pi-timeline.jsonl")

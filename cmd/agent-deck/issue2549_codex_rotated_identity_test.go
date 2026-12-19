@@ -125,6 +125,7 @@ func TestIssue2549_SendAdoptsRotatedLiveThread(t *testing.T) {
 			if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
 				t.Fatal(err)
 			}
+			writeOwnedThread(t, home, issue2549NewThread, "22", inst.ID, inst.ProjectPath)
 			startRotatedCodexPane(t, root, home, inst, issue2549OldThread, issue2549NewThread)
 
 			guard, err := issue2549Guard(inst, []*session.Instance{inst}, storage)
@@ -188,6 +189,7 @@ func TestIssue2549_PeerOwnedLiveThreadIsNotAdopted(t *testing.T) {
 		t.Fatal(err)
 	}
 	startLegacyCodexPane(t, peer, issue2549NewThread)
+	writeOwnedThread(t, home, issue2549NewThread, "22", inst.ID, inst.ProjectPath)
 	startRotatedCodexPane(t, root, home, inst, issue2549OldThread, issue2549NewThread)
 
 	_, err := issue2549Guard(inst, []*session.Instance{inst, peer}, storage)

@@ -250,15 +250,8 @@ func TestCodexAcceptanceGuardHydratesLegacyIdentity(t *testing.T) {
 	}
 
 	const sessionID = "11111111-2222-4333-8444-555555555555"
-	rollout := filepath.Join(home, "codex", "sessions", "2026", "09", "15", "rollout-test-"+sessionID+".jsonl")
-	if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rollout, []byte(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-existing"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	inst := session.NewInstanceWithTool("legacy-codex-identity", project, "codex")
+	writeOwnedThread(t, filepath.Join(home, "codex"), sessionID, "15", inst.ID, project)
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
@@ -345,11 +338,20 @@ func startLegacyCodexPane(t *testing.T, inst *session.Instance, identity string)
 
 func writeLegacyCodexRollout(t *testing.T, home, identity, suffix string) {
 	t.Helper()
+	writeOwnedThread(t, home, identity, suffix, "", "")
+}
+
+func threadHeader(identity, owner, project string) string {
+	return fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q,"thread_source":"user","developer_instructions":%q}}`+"\n", identity, project, "- session id: "+owner)
+}
+
+func writeOwnedThread(t *testing.T, home, identity, suffix, owner, project string) {
+	t.Helper()
 	path := filepath.Join(home, "sessions", "2026", "09", suffix, "rollout-test-"+identity+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-existing"}}`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(threadHeader(identity, owner, project)+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-existing"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -395,8 +397,8 @@ func TestLegacyCodexIdentityHydrationRefusesUntrustedCandidates(t *testing.T) {
 		{name: "stale missing target", paneID: candidate, want: "identity is unavailable"},
 		{name: "empty identity", startPane: true, want: "identity is unavailable"},
 		{name: "malformed identity", startPane: true, paneID: "not-a-uuid", want: "invalid live Codex session identity"},
-		{name: "missing rollout", startPane: true, paneID: candidate, want: "no unique current rollout"},
-		{name: "mismatched rollout", startPane: true, paneID: candidate, rolloutIDs: []string{mismatch}, want: "no unique current rollout"},
+		{name: "missing rollout", startPane: true, paneID: candidate, want: "no exact context artifact"},
+		{name: "mismatched rollout", startPane: true, paneID: candidate, rolloutIDs: []string{mismatch}, want: "no exact context artifact"},
 		{name: "ambiguous rollout", startPane: true, paneID: candidate, rolloutIDs: []string{candidate, candidate}, want: "ambiguous exact context artifact"},
 		{name: "stale peer binding owns live identity", startPane: true, paneID: candidate, rolloutIDs: []string{candidate}, peer: true, want: "already owned"},
 	}
@@ -415,7 +417,7 @@ func TestLegacyCodexIdentityHydrationRefusesUntrustedCandidates(t *testing.T) {
 				startLegacyCodexPane(t, inst, tt.paneID)
 			}
 			for i, identity := range tt.rolloutIDs {
-				writeLegacyCodexRollout(t, home, identity, fmt.Sprintf("%02d", i+15))
+				writeOwnedThread(t, home, identity, fmt.Sprintf("%02d", i+15), inst.ID, project)
 			}
 
 			peers := []*session.Instance{inst}
@@ -464,11 +466,11 @@ func TestLegacyCodexIdentityHydrationRequiresCurrentGeneration(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(rollout, []byte(`{"type":"event_msg","payload":{"type":"agent_message"}}`+"\n"), 0o600); err != nil {
+	inst := session.NewInstanceWithTool("legacy-empty-generation", project, "codex")
+	if err := os.WriteFile(rollout, []byte(threadHeader(identity, inst.ID, project)+`{"type":"event_msg","payload":{"type":"agent_message"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	inst := session.NewInstanceWithTool("legacy-empty-generation", project, "codex")
 	startLegacyCodexPane(t, inst, identity)
 	storage, err := session.NewStorageWithProfile("legacy_empty_generation")
 	if err != nil {

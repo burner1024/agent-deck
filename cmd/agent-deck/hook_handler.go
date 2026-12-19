@@ -566,14 +566,11 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	}
 	// Who fired this hook (hook_claude_process.go), decided once from the
 	// process tree and Claude's own session records, never from the payload.
-	// A hook proven to come from another Claude than the pane's own is
-	// dropped whole, before any side effect (status, trace, comms spool,
-	// inbox, ledger, turn origin):
-	//   - issue #2683: a Claude background/supervisor worker carries the env
-	//     of whichever pane first started it;
-	//   - issue #3617: a headless `claude -p` (or any Claude started inside
-	//     the pane's Claude) inherits AGENTDECK_INSTANCE_ID.
+	// Route background workers to the pane that parked the job (#2683).
+	// Drop unowned workers and hooks from a nested Claude (#3617) before
+	// tracing, status, or inbox side effects.
 	var proc claudeHookProcess
+	ownerProfile := ""
 	if !isKimiHookPayload(payload) {
 		proc = inspectClaudeHookProcess()
 		hookSessionID := strings.TrimSpace(payload.SessionID)
@@ -581,21 +578,48 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 			hookSessionID = strings.TrimSpace(payload.ConversationID)
 		}
 		if proc.backgroundWorker() {
-			logBgWorkerHookDropOnce(instanceID, hookSessionID, payload.HookEventName)
-			return
-		}
-		if reason := proc.foreignReason(otherAgentShapedPayload(payload)); reason != "" {
+			ownerID, profile := proc.parkingInstance()
+			if ownerID == "" {
+				logBgWorkerHookDropOnce(instanceID, hookSessionID, payload.HookEventName)
+				return
+			}
+			instanceID, ownerProfile = ownerID, profile
+			// Parking proves where status belongs. Inbox and ledger drains
+			// still require proof that the hook ran in the pane's own agent.
+			proc = claudeHookProcess{Reason: "parked_background_worker"}
+		} else if reason := proc.foreignReason(otherAgentShapedPayload(payload)); reason != "" {
 			logForeignClaudeHookOnce(instanceID, hookSessionID, "reject", "hook_from_"+reason, "", payload.HookEventName)
 			return
 		}
+	}
+	if ownerProfile != "" {
+		// The worker's env names the profile of the pane that started it; every
+		// later lookup in this process (status, bindings, inbox) is the owner's.
+		if err := os.Setenv("AGENTDECK_PROFILE", ownerProfile); err != nil {
+			return
+		}
+	}
+	// A Claude, Gemini, Cursor or pi process started from a Codex pane's shell
+	// inherits AGENTDECK_INSTANCE_ID; its hooks are not the Codex session's.
+	// Managed launches stamp the owning tool in AGENTDECK_TOOL, and turn-based
+	// hook payloads always carry turn_id. Panes without
+	// AGENTDECK_TOOL and plain "codex" panes pay no I/O on the synchronous
+	// PreToolUse path; other tool names read the cached tool definitions.
+	if tool := strings.TrimSpace(os.Getenv("AGENTDECK_TOOL")); ownerProfile == "" && tool != "" && session.IsCodexCompatible(tool) &&
+		strings.TrimSpace(rawString(payload.TurnID)) == "" {
+		foreignSessionID := strings.TrimSpace(payload.SessionID)
+		if foreignSessionID == "" {
+			foreignSessionID = strings.TrimSpace(payload.ConversationID)
+		}
+		logHookDropOnce(instanceID, foreignSessionID, payload.HookEventName, tool, ".foreign-harness-dropped", "hook_from_foreign_harness")
+		return
 	}
 	// Agent activity tracing (ASK-129): one redacted spool line, no SQLite,
 	// errors ignored; a no-op unless [trace] level / AGENTDECK_TRACE is on.
 	// Before the PreToolUse sync gate: tracing records every tool edge it is
 	// given, the gate only protects the status file's ordering. After the
-	// background-worker drop (#2683): those hooks belong to no pane, so a
-	// trace span keyed on this instance would misattribute them too.
-	spoolTraceFromHook(instanceID, data, receivedAt)
+	// background-worker routing (#2683), so traces credit the parking owner.
+	spoolTraceFromHookInProfile(instanceID, ownerProfile, data, receivedAt)
 	if payload.HookEventName == "PreToolUse" && os.Getenv(session.PreToolHookSyncMarkerEnv) != "1" {
 		// An old async hook can first be scheduled after a newer Stop or
 		// permission event. No payload timestamp can recover that order.
@@ -660,6 +684,8 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 			case inboxOwner:
 				// Deferred: runs after this hook's drains.
 				defer settleInboxDeferral(instanceID)
+			case ownerProfile != "":
+				// The parking worker leaves inbox ownership to the pane.
 			case childOfHealthySession(instanceID, proc):
 				// A child of the healthy, proven session: nothing to mark.
 			default:

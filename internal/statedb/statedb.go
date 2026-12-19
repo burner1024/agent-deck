@@ -1966,6 +1966,12 @@ func (s *StateDB) WriteCodexSessionBinding(id, sessionID string, detectedAt time
 	return s.writeHarnessSessionBinding(id, sessionID, "codex", detectedAt)
 }
 
+// WriteOpenCodeSessionBinding records the session an OpenCode child's own event stream named, so the
+// binding outlives the process that read the stream.
+func (s *StateDB) WriteOpenCodeSessionBinding(id, sessionID string, detectedAt time.Time) error {
+	return s.writeHarnessSessionBinding(id, sessionID, "opencode", detectedAt)
+}
+
 // WriteGeminiSessionBinding is the Gemini counterpart of
 // WriteClaudeSessionBinding. See that function's doc comment for the
 // PERSIST-12 / json_set / withBusyRetry rationale; the Gemini rebind
@@ -2379,7 +2385,16 @@ func (s *StateDB) SetAcknowledgedStamped(id string, ack bool) (WriteStamps, erro
 		v, at = 1, time.Now().UnixMilli()
 	}
 	if err := withBusyRetry(func() error {
-		_, err := s.db.Exec("UPDATE instances SET acknowledged = ?, acknowledged_at = ? WHERE id = ?", v, at, id)
+		// Clearing also drops SetAcknowledgedTurn's record, or the next load
+		// would acknowledge the turn again.
+		_, err := s.db.Exec(
+			`UPDATE instances
+			   SET acknowledged = ?, acknowledged_at = ?,
+			       tool_data = CASE WHEN ? = 0 AND json_valid(tool_data)
+			                        THEN json_remove(tool_data, '$.' || ?, '$.' || ?) ELSE tool_data END
+			 WHERE id = ?`,
+			v, at, v, ToolDataAcknowledgedHookKey, ToolDataAcknowledgedOpenCodeKey, id,
+		)
 		return err
 	}); err != nil {
 		return WriteStamps{}, err
@@ -2416,6 +2431,35 @@ func (s *StateDB) SetAcknowledgedAt(id string, at time.Time) (bool, error) {
 	}
 	_, err := s.touchStamp()
 	return true, err
+}
+
+// The tool_data extras-zone keys naming the turn a user acknowledged: the
+// hook event's receive time (unix nanoseconds) for hook tools, the project's latest
+// session update (unix milliseconds) for OpenCode.
+const (
+	ToolDataAcknowledgedHookKey     = "acknowledged_hook_ts"
+	ToolDataAcknowledgedOpenCodeKey = "acknowledged_opencode_updated"
+)
+
+// SetAcknowledgedTurn is SetAcknowledged(id, true) that also records which
+// turn was seen under key (one of the keys above), so a process that loads
+// the row (a one-pass listing) can tell that turn, and no later one, is
+// acknowledged.
+func (s *StateDB) SetAcknowledgedTurn(id, key string, turn int64) error {
+	if err := withBusyRetry(func() error {
+		_, err := s.db.Exec(
+			`UPDATE instances
+			   SET acknowledged = 1, acknowledged_at = ?,
+			       tool_data = json_set(COALESCE(tool_data, '{}'), '$.' || ?, ?)
+			 WHERE id = ?`,
+			time.Now().UnixMilli(), key, turn, id,
+		)
+		return err
+	}); err != nil {
+		return err
+	}
+	_, err := s.touchStamp()
+	return err
 }
 
 // SetArchived sets or clears the archive timestamp for a single instance via a

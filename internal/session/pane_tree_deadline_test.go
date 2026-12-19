@@ -14,6 +14,7 @@ import (
 // fallback run under a deadline, and the probe reports an incomplete forest
 // instead of waiting forever (issue #3026).
 func TestPaneProcessTreePIDsHungPSAndPgrepAreBounded(t *testing.T) {
+	useProcessTableFromPS(t)
 	dir := t.TempDir()
 	write := func(name, body string) {
 		t.Helper()

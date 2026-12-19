@@ -2,7 +2,6 @@ package session
 
 import (
 	"io/fs"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,14 +22,6 @@ func TestCodexBootstrapWalkDoesNotHoldStatusLock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("CODEX_HOME", home)
-			dayDir := filepath.Join(home, "sessions", "2026", "10", "17")
-			if err := os.MkdirAll(dayDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			rollout := filepath.Join(dayDir, "rollout-2026-10-17T00-00-00-11111111-2222-3333-4444-555555555555.jsonl")
-			if err := os.WriteFile(rollout, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
@@ -49,6 +40,7 @@ func TestCodexBootstrapWalkDoesNotHoldStatusLock(t *testing.T) {
 				lastCodexProbeAt: time.Now(),
 			}
 
+			ownedCodexRollout(t, inst, "11111111-2222-3333-4444-555555555555")
 			done := make(chan struct{})
 			go func() {
 				defer close(done)

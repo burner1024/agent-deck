@@ -46,7 +46,7 @@ func writeCodexHookRecord(t *testing.T, instanceID, status, sessionID, event str
 func seedCodexMainAndSubagent(t *testing.T, codexHome string) (mainSID, subSID string) {
 	t.Helper()
 	mainSID, subSID = uniqueSID(t), uniqueSID(t)
-	seedCodex155Rollout(t, codexHome, mainSID, uniqueSID(t))
+	seedCodex155Rollout(t, &Instance{ID: "main", ProjectPath: "/tmp/sb-codex"}, codexHome, mainSID, uniqueSID(t))
 	seedCodexRolloutWithMeta(t, codexHome, subSID, "subagent", mainSID, true)
 	return mainSID, subSID
 }

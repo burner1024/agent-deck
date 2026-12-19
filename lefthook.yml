@@ -1,9 +1,7 @@
 # Local CI pipeline
 # Called automatically on git push (via pre-push hook) or manually: make ci
 #
-# pre-push runs serially (piped: true) to avoid a race between `css-verify`
-# and `lint` on the transient internal/web/static/.brute-tw.src.css file —
-# see issue #1146 and the comment on pre-push below.
+# No lint here: GitHub's golangci-lint workflow lints every push.
 #
 # Usage:
 #   make ci              Run full CI checks locally
@@ -11,19 +9,13 @@
 
 pre-push:
   # piped: true runs the commands below in the order they appear and stops on
-  # the first failure. We need ordered execution (not parallel) because
-  # `css-verify` momentarily writes `internal/web/static/.brute-tw.src.css`
-  # while `golangci-lint` snapshots `//go:embed static/*` — ~30% of runs the
-  # snapshot caught the transient file and lint failed (issue #1146). Order
-  # is fast-failing-first: css-verify, lint, build, then the longer test.
+  # the first failure, fast-failing-first: css-verify, build, then the longer
+  # test.
   piped: true
   commands:
     css-verify:
       run: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX make css-verify
       tags: [quality, css]
-    lint:
-      run: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX golangci-lint run
-      tags: [quality]
     build:
       run: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX go build -o /dev/null ./cmd/agent-deck/
       tags: [build]

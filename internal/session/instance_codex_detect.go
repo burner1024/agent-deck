@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -60,7 +59,7 @@ func (i *Instance) startCodexDetection() {
 // Session ID is a UUID that can be extracted from the filename
 // Since Codex has no "session list" command, we scan the filesystem
 func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr error) string {
-	sessionID = i.filterCodexProcessProbeCandidate(sessionID)
+	sessionID = i.verifiedCodexThread(sessionID)
 	if sessionID == "" && probeErr == nil {
 		if threadID, live := i.liveCodexBootstrapEvidence(nil); live {
 			i.recordCodexOwnership(threadID)
@@ -76,7 +75,7 @@ func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr err
 		if exclude == nil {
 			return ""
 		}
-		sessionID = i.queryCodexSession(exclude, true)
+		sessionID = i.queryCodexSession(exclude)
 		i.recordCodexOwnership(sessionID)
 		return sessionID
 	}
@@ -201,11 +200,8 @@ func runWithTimeout(timeout time.Duration, op func()) bool {
 const codexWalkDirTimeout = 5 * time.Second
 
 // queryCodexSession scans Codex sessions and returns the best candidate.
-// Selection strategy:
-//  1. Prefer sessions whose JSONL metadata matches this instance's project path.
-//  2. Optionally allow unscoped fallback (no cwd metadata) for initial bootstrap.
-func (i *Instance) queryCodexSession(excludeIDs map[string]bool, allowUnscoped bool) string {
-	return queryCodexSessionWith(i.getCodexHomeDir(), i.ProjectPath, i.CodexStartedAt, i.ID, excludeIDs, allowUnscoped)
+func (i *Instance) queryCodexSession(excludeIDs map[string]bool) string {
+	return queryCodexSessionWith(i.getCodexHomeDir(), i.EffectiveWorkingDir(), i.CodexStartedAt, i.ID, excludeIDs)
 }
 
 // codexWalkDir walks $CODEX_HOME/sessions during bootstrap discovery. Test seam.
@@ -214,7 +210,7 @@ var codexWalkDir = filepath.WalkDir
 // queryCodexSessionWith is queryCodexSession over explicit inputs, so the
 // status pass can run the (up to codexWalkDirTimeout) walk without holding
 // i.mu, and a timed-out walk goroutine never reads Instance fields (#2674).
-func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, instanceID string, excludeIDs map[string]bool, allowUnscoped bool) string {
+func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, instanceID string, excludeIDs map[string]bool) string {
 	sessionsDir := filepath.Join(codexHome, "sessions")
 	if _, err := os.Stat(sessionsDir); os.IsNotExist(err) {
 		return ""
@@ -222,12 +218,8 @@ func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, 
 
 	uuidPattern := uuidPatternRE
 
-	var bestScopedID string
+	var bestScopedID, bestPath string
 	var bestScopedTime time.Time
-	var bestUnscopedID string
-	var bestUnscopedTime time.Time
-
-	normalizedProjectPath := normalizePath(projectPath)
 
 	var walkErr error
 	if !runWithTimeout(codexWalkDirTimeout, func() {
@@ -236,12 +228,12 @@ func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, 
 				return nil // Skip errors
 			}
 
-			if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			if !d.Type().IsRegular() || !strings.HasPrefix(d.Name(), "rollout-") || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil
 			}
 
 			sessionID := uuidPattern.FindString(d.Name())
-			if sessionID == "" {
+			if sessionID == "" || !strings.HasSuffix(d.Name(), "-"+sessionID+".jsonl") {
 				return nil
 			}
 			if excludeIDs != nil && excludeIDs[sessionID] {
@@ -272,21 +264,8 @@ func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, 
 				}
 			}
 
-			matchesProject, hasProjectMetadata := codexSessionMatchesProject(path, normalizedProjectPath)
-			if matchesProject {
-				if bestScopedID == "" || info.ModTime().After(bestScopedTime) {
-					bestScopedID = sessionID
-					bestScopedTime = info.ModTime()
-				}
-				return nil
-			}
-
-			// Use unscoped records only when bootstrapping and metadata is unavailable.
-			if allowUnscoped && !hasProjectMetadata {
-				if bestUnscopedID == "" || info.ModTime().After(bestUnscopedTime) {
-					bestUnscopedID = sessionID
-					bestUnscopedTime = info.ModTime()
-				}
+			if (bestScopedID == "" || info.ModTime().After(bestScopedTime)) && checkCodexOwner(path, sessionID, projectPath, instanceID) == nil {
+				bestScopedID, bestPath, bestScopedTime = sessionID, path, info.ModTime()
 			}
 
 			return nil
@@ -306,105 +285,17 @@ func queryCodexSessionWith(codexHome, projectPath string, codexStartedAt int64, 
 		sessionLog.Debug("codex_scan_error", slog.String("error", walkErr.Error()))
 	}
 
-	if bestScopedID != "" {
-		return bestScopedID
+	if bestScopedID == "" {
+		return ""
 	}
-	if allowUnscoped {
-		return bestUnscopedID
-	}
-	return ""
-}
-
-// codexSessionMatchesProject checks whether a Codex session file belongs to the
-// current project by inspecting JSONL metadata fields (cwd/workdir/path).
-// Returns:
-//   - match=true if project path matches
-//   - known=true if any project metadata field was found
-func codexSessionMatchesProject(sessionFilePath, normalizedProjectPath string) (match bool, known bool) {
-	if normalizedProjectPath == "" {
-		return false, false
-	}
-
-	file, err := os.Open(sessionFilePath)
+	matches, err := exactCodexRolloutMatches(bestScopedID, codexHome)
 	if err != nil {
-		return false, false
-	}
-	defer file.Close()
-
-	const maxLines = 256
-
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-
-	lineCount := 0
-	foundMetadata := false
-
-	for scanner.Scan() {
-		lineCount++
-		cwd := extractCodexCWDFromJSONLine(scanner.Bytes())
-		if cwd != "" {
-			foundMetadata = true
-			if normalizePath(cwd) == normalizedProjectPath {
-				return true, true
-			}
-		}
-		if lineCount >= maxLines {
-			break
-		}
-	}
-
-	return false, foundMetadata
-}
-
-// extractCodexCWDFromJSONLine extracts cwd-like project fields from one JSONL record.
-func extractCodexCWDFromJSONLine(line []byte) string {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(line, &raw); err != nil {
 		return ""
 	}
-
-	keys := []string{"cwd", "workdir", "working_dir", "directory", "path"}
-	for _, key := range keys {
-		if val := decodeJSONStringField(raw, key); val != "" {
-			return val
-		}
-	}
-
-	if payloadRaw, ok := raw["payload"]; ok && len(payloadRaw) > 0 {
-		var payloadObj map[string]json.RawMessage
-		if err := json.Unmarshal(payloadRaw, &payloadObj); err == nil {
-			for _, key := range keys {
-				if val := decodeJSONStringField(payloadObj, key); val != "" {
-					return val
-				}
-			}
-		}
-	}
-	if contextRaw, ok := raw["context"]; ok && len(contextRaw) > 0 {
-		var contextObj map[string]json.RawMessage
-		if err := json.Unmarshal(contextRaw, &contextObj); err == nil {
-			for _, key := range keys {
-				if val := decodeJSONStringField(contextObj, key); val != "" {
-					return val
-				}
-			}
-		}
-	}
-
-	return ""
-}
-
-func decodeJSONStringField(raw map[string]json.RawMessage, key string) string {
-	value, ok := raw[key]
-	if !ok || len(value) == 0 {
+	if path, err := uniqueRegularArtifact(matches, "rollout for "+bestScopedID); err != nil || path != bestPath {
 		return ""
 	}
-	var s string
-	if err := json.Unmarshal(value, &s); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(s)
+	return bestScopedID
 }
 
 // collectOtherCodexSessionIDs enumerates other managed tmux sessions and returns
@@ -415,9 +306,9 @@ func (i *Instance) collectOtherCodexSessionIDs() map[string]bool {
 
 // shouldScanCodexSession returns whether we should run an expensive filesystem
 // scan for Codex session rotation right now.
-func (i *Instance) shouldScanCodexSession(allowUnscoped bool) bool {
+func (i *Instance) shouldScanCodexSession(recentStart bool) bool {
 	interval := codexRotationScanInterval
-	if allowUnscoped {
+	if recentStart {
 		interval = codexBootstrapScanInterval
 	}
 
@@ -496,6 +387,15 @@ func (i *Instance) collectTmuxPaneProcessTreePIDs(pass *StatusUpdatePass) ([]int
 	treePIDs, psErr := pass.processTree(panePIDs)
 	if psErr == nil {
 		return treePIDs, paneErr
+	}
+
+	// procfs: a pane pid the table lacked (started after a pass's snapshot,
+	// or gone) is walked in a fresh table, keeping the pid itself, as the
+	// pgrep walk below does.
+	if root := hostProcRoot; root != "" {
+		if snap, err := readProcSnapshot(root); err == nil {
+			return walkProcSnapshotFrom(panePIDs, snap), errors.Join(paneErr, snap.parseErr)
+		}
 	}
 
 	// Fallback path for environments where ps output is unavailable/unexpected.
@@ -701,6 +601,9 @@ func collectProcessTreePIDsViaPgrep(ctx context.Context, rootPID int) ([]int, er
 }
 
 func isLikelyCodexProcessPID(pid int) (bool, error) {
+	if root := hostProcRoot; root != "" {
+		return procCodexVerdict(root, pid, nil)
+	}
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	argsOut, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
@@ -1003,9 +906,9 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 
 	envSessionID := ""
 
-	// 1. Try to read from tmux environment first (authoritative if set)
+	// 1. Check the pane hint before accepting any change in identity.
 	if i.tmuxSession != nil {
-		if sessionID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && sessionID != "" {
+		if sessionID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && sessionID != "" && (sessionID == i.CodexSessionID || i.validateCodexBinding(sessionID) == nil) {
 			envSessionID = sessionID
 			changed := i.CodexSessionID != sessionID
 			if changed {
@@ -1024,7 +927,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	missingProbeDep := ""
 	if i.shouldRunCodexProcessProbe(forceProbe) {
 		sessionID, missingDep, probeErr := i.queryCodexSessionFromProcessFiles(pass)
-		sessionID = i.filterCodexProcessProbeCandidate(sessionID)
+		sessionID = i.verifiedCodexThread(sessionID)
 		if sessionID != "" {
 			changed := sessionID != i.CodexSessionID
 			if changed {
@@ -1063,9 +966,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 		return missingProbeDep
 	}
 
-	// Only allow unscoped fallback when we don't have a known session ID yet.
-	allowUnscoped := envSessionID == "" && i.CodexSessionID == "" && i.CodexStartedAt > 0
-	if !i.shouldScanCodexSession(allowUnscoped) {
+	if !i.shouldScanCodexSession(i.CodexStartedAt > 0) {
 		return missingProbeDep
 	}
 	if threadID, live := i.liveCodexBootstrapEvidence(pass); live {
@@ -1081,7 +982,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	}
 
 	if statusLocked {
-		return i.bootstrapCodexSessionStatusLocked(excludeIDs, pass, allowUnscoped, envSessionID, missingProbeDep)
+		return i.bootstrapCodexSessionStatusLocked(excludeIDs, pass, envSessionID, missingProbeDep)
 	}
 
 	// Fetch peer ownership before taking the bootstrap selection lock. Status
@@ -1109,7 +1010,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 		}
 	}
 
-	if sessionID := i.queryCodexSession(excludeIDs, allowUnscoped); sessionID != "" {
+	if sessionID := i.queryCodexSession(excludeIDs); sessionID != "" {
 		i.publishCodexBootstrapSession(sessionID, envSessionID)
 	}
 	return missingProbeDep
@@ -1120,7 +1021,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 // around the ownership refresh and the $CODEX_HOME walk: holding it there
 // stalled every render-path reader for up to codexWalkDirTimeout (#2674).
 // Lock order is codexBootstrapMu before i.mu.
-func (i *Instance) bootstrapCodexSessionStatusLocked(excludeIDs map[string]bool, pass *StatusUpdatePass, allowUnscoped bool, envSessionID, missingProbeDep string) string {
+func (i *Instance) bootstrapCodexSessionStatusLocked(excludeIDs map[string]bool, pass *StatusUpdatePass, envSessionID, missingProbeDep string) string {
 	if pass == nil {
 		pass = &StatusUpdatePass{}
 	}
@@ -1155,10 +1056,10 @@ func (i *Instance) bootstrapCodexSessionStatusLocked(excludeIDs map[string]bool,
 			return missingProbeDep // Unknown ownership must not become a guessed binding.
 		}
 	}
-	codexHome, projectPath, startedAt, id := i.getCodexHomeDir(), i.ProjectPath, i.CodexStartedAt, i.ID
+	codexHome, projectPath, startedAt, id := i.getCodexHomeDir(), i.EffectiveWorkingDir(), i.CodexStartedAt, i.ID
 
 	i.mu.Unlock()
-	sessionID := queryCodexSessionWith(codexHome, projectPath, startedAt, id, excludeIDs, allowUnscoped)
+	sessionID := queryCodexSessionWith(codexHome, projectPath, startedAt, id, excludeIDs)
 	i.mu.Lock()
 
 	if sessionID != "" && !superseded() {

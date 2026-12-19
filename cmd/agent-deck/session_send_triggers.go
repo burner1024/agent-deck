@@ -11,7 +11,7 @@ import (
 )
 
 // sendSourceFlagHelp documents `session send --source`.
-const sendSourceFlagHelp = "Name the sender for 'agent-deck triggers' (kind:name such as heartbeat:ops or channel:telegram, or a job name); default $AGENTDECK_SOURCE, else inferred from launchd/systemd/cron/ssh"
+const sendSourceFlagHelp = "Name the sender for 'agent-deck triggers' (kind:name such as heartbeat:ops or channel:telegram, or a job name); default $AGENTDECK_SOURCE, else inferred from launchd/systemd/cron/ssh; outside a session, any source but cli, ssh or channel also tags the message into a Claude session"
 
 // sendTriggerFire records the trigger fire of one `session send` (issue
 // #2702). Recording is best-effort: an error is logged and never changes

@@ -138,7 +138,12 @@ func hydrateLegacyCodexIdentity(
 	}
 
 	candidate, processOwned := live, live != ""
-	if !processOwned {
+	pending := false
+	if !processOwned && stored == "" {
+		candidate = inst.PendingCodexThreadID()
+		pending = candidate != ""
+	}
+	if !processOwned && !pending {
 		// Panes from earlier builds can carry a disk-scan guess (#2394), so
 		// the pane environment only ever fills an empty identity.
 		candidate = liveCodexSessionID(inst)
@@ -146,7 +151,11 @@ func hydrateLegacyCodexIdentity(
 	if candidate == "" {
 		return errCodexIdentityUnavailable
 	}
-	if _, _, err := session.SetField(inst, session.FieldCodexSessionID, candidate, nil); err != nil {
+	if pending {
+		// This CLI invocation uses the lock to fence the first send. The row
+		// and pane stay unbound until the rollout can be verified.
+		inst.CodexSessionID = candidate
+	} else if _, _, err := session.SetField(inst, session.FieldCodexSessionID, candidate, nil); err != nil {
 		restore()
 		return fmt.Errorf("invalid live Codex session identity: %w", err)
 	}
@@ -162,6 +171,9 @@ func hydrateLegacyCodexIdentity(
 		}
 	}
 
+	if pending {
+		return nil
+	}
 	generation, err := codexAcceptanceGeneration(inst)
 	if err != nil {
 		restore()

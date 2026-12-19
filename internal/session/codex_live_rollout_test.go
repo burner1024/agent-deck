@@ -63,7 +63,7 @@ func TestCodexLiveRolloutMacappReceiptCase(t *testing.T) {
 	t.Setenv("CODEX_HOME", home)
 	cwd := t.TempDir()
 	now := time.Now()
-	main := writeRollout(t, home, "01a0cd45-e811-7dd2-825d-f110cd204fb0", cwd, "", "", now.Add(-2*time.Second))
+	main := writeRollout(t, home, "01a0cd45-e811-7dd2-825d-f110cd204fb0", cwd, "", `{"type":"turn_context","payload":{"developer_instructions":"- session id: c1"}}`, now.Add(-2*time.Second))
 	sub := writeRollout(t, home, "01a0cd47-7719-7df3-8eb3-1616c67ce9ea", cwd, "01a0cd45-e811-7dd2-825d-f110cd204fb0", "", now)
 	writeRollout(t, home, "01a0cd99-0000-7000-8000-000000000000", t.TempDir(), "", "", now) // other directory
 	stubCodexPaneOpenPaths(t, []string{main}, nil)
@@ -103,7 +103,7 @@ func TestCodexLiveRolloutPrefersTheOneReferencingTheStoredID(t *testing.T) {
 	cwd := t.TempDir()
 	now := time.Now()
 	stored := "01b00000-0000-7000-8000-000000000001"
-	refs := writeRollout(t, home, "01b00000-0000-7000-8000-00000000000a", cwd, "", `{"type":"event_msg","payload":{"type":"task_started","turn_id":"`+stored+`"}}`, now.Add(-5*time.Second))
+	refs := writeRollout(t, home, "01b00000-0000-7000-8000-00000000000a", cwd, "", `{"type":"turn_context","payload":{"developer_instructions":"- session id: c2"}}`+"\n"+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"`+stored+`"}}`, now.Add(-5*time.Second))
 	writeRollout(t, home, "01b00000-0000-7000-8000-00000000000b", cwd, "", "", now)
 	inst := &Instance{ID: "c2", Tool: "codex", ProjectPath: cwd, CodexSessionID: stored, CreatedAt: now.Add(-time.Minute)}
 	if got := CodexLiveRolloutPath(inst, nil); got != refs {
@@ -165,7 +165,7 @@ func TestCodexLiveRolloutNeverBindsAnotherThread(t *testing.T) {
 	}
 	// Once it references the stored id structurally it is this session's.
 	mine := writeRollout(t, home, "01c00000-0000-7000-8000-00000000000a", cwd, "",
-		`{"type":"event_msg","payload":{"type":"thread_settings_applied","previous_thread_id":"`+stored+`"}}`, now.Add(-10*time.Second))
+		`{"type":"turn_context","payload":{"developer_instructions":"- session id: a"}}`+"\n"+`{"type":"event_msg","payload":{"type":"thread_settings_applied","previous_thread_id":"`+stored+`"}}`, now.Add(-10*time.Second))
 	if got := CodexLiveRolloutPath(a, []*Instance{a, b}); got != mine {
 		t.Fatalf("got %s, want the thread referencing the stored id %s", got, mine)
 	}
@@ -186,7 +186,7 @@ func TestCodexLiveRolloutPrefersThePaneProcessThread(t *testing.T) {
 	t.Setenv("CODEX_HOME", home)
 	cwd := t.TempDir()
 	now := time.Now()
-	held := writeRollout(t, home, "01d00000-0000-7000-8000-00000000000a", cwd, "", "", now.Add(-10*time.Second))
+	held := writeRollout(t, home, "01d00000-0000-7000-8000-00000000000a", cwd, "", `{"type":"turn_context","payload":{"developer_instructions":"- session id: p"}}`, now.Add(-10*time.Second))
 	writeRollout(t, home, "01d00000-0000-7000-8000-00000000000b", cwd, "", "", now)
 	stubCodexPaneOpenPaths(t, []string{held}, nil)
 	inst := &Instance{ID: "p", Tool: "codex", ProjectPath: cwd, CodexSessionID: "01d00000-0000-7000-8000-000000000001", CreatedAt: now.Add(-time.Minute)}

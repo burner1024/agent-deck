@@ -38,7 +38,13 @@ func codexLiveStatusLine(content string) bool {
 			break
 		}
 	}
-	for i := composer - 1; i >= 0; i-- {
+	// Newer frames box the composer. Skip only its solid top border,
+	// never a "Worked for" separator above a completed turn.
+	i := composer - 1
+	if i >= 0 && strings.HasPrefix(lines[i], "─────") && strings.Trim(lines[i], "─ ") == "" {
+		i--
+	}
+	for ; i >= 0; i-- {
 		line := lines[i]
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "  └ ") {
 			continue

@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// Oracle for #2529, identical on origin/main and the PR head. It writes the
-// rollout header from the issue verbatim (placeholders replaced by ids).
+// Reproduce the Guardian hierarchy with the owning session in the user instructions.
 func writeIssue2529Rollout(t *testing.T, codexHome, sid, header string) {
 	t.Helper()
 	dir := filepath.Join(codexHome, "sessions", "2026", "10", "07")
@@ -30,7 +29,7 @@ func issue2529Fixture(t *testing.T) (*Instance, string, string) {
 	inst, codexHome := newCodexGateInstance(t)
 	mainSID, guardianSID := uniqueSID(t), uniqueSID(t)
 	writeIssue2529Rollout(t, codexHome, mainSID,
-		`{"type":"session_meta","payload":{"id":"`+mainSID+`","thread_source":"user","source":"cli","cwd":"`+inst.ProjectPath+`"}}`)
+		`{"type":"session_meta","payload":{"id":"`+mainSID+`","thread_source":"user","source":"cli","developer_instructions":"- session id: `+inst.ID+`","cwd":"`+inst.ProjectPath+`"}}`)
 	writeIssue2529Rollout(t, codexHome, guardianSID,
 		`{"type":"session_meta","payload":{"id":"`+guardianSID+`","thread_source":"guardian_review","source":{"subagent":{"other":"guardian"}},"parent_thread_id":"`+mainSID+`","cwd":"`+inst.ProjectPath+`"}}`)
 	return inst, mainSID, guardianSID

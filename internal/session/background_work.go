@@ -145,6 +145,10 @@ type transcriptBackgroundScan struct {
 	// label a count that outlived its launch record in the tail window.
 	LastWorkflow string
 	LastAgent    string
+	// HandedOff: the last record is a continued-in handoff (#2683), so the
+	// conversation lives on in a successor transcript. Only a trigger for
+	// followClaudeContinuedIn, which re-reads and guards the chain itself.
+	HandedOff bool
 }
 
 // bgTranscriptRecord is the subset of a transcript record the scan reads.
@@ -345,6 +349,7 @@ func scanTranscriptBackground(lines []string) transcriptBackgroundScan {
 		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.IsSidechain {
 			continue
 		}
+		sc.HandedOff = rec.Type == "continued-in"
 		at, _ := time.Parse(time.RFC3339Nano, rec.Timestamp)
 		switch rec.Type {
 		case "assistant":
@@ -522,38 +527,47 @@ func backgroundLaunch(rec bgTranscriptRecord, uses map[string]bgToolUse, at time
 // evidence (launch record or the turn_duration that counted it).
 func (sc transcriptBackgroundScan) inFlight() (tmux.BackgroundWork, time.Time) {
 	for _, kind := range []string{tmux.BackgroundKindWorkflow, tmux.BackgroundKindAgent, tmux.BackgroundKindBash, tmux.BackgroundKindMonitor, tmux.BackgroundKindWatcher} {
-		var newest *transcriptBackgroundTask
-		for idx := range sc.Pending {
-			if sc.Pending[idx].Kind == kind {
-				newest = &sc.Pending[idx]
-			}
+		if work, at, ok := sc.inFlightOf(kind); ok {
+			return work, at
 		}
-		count, last := 0, ""
-		switch kind {
-		case tmux.BackgroundKindWorkflow:
-			count, last = sc.TurnWorkflows, sc.LastWorkflow
-		case tmux.BackgroundKindAgent:
-			count, last = sc.TurnAgents, sc.LastAgent
-		}
-		if newest == nil && count == 0 {
-			continue
-		}
-		work := tmux.BackgroundWork{Kind: kind, Source: "transcript"}
-		if work.Watching() {
-			work.Count = sc.passiveCount()
-		}
-		var at time.Time
-		if newest != nil {
-			work.Task, at = newest.Name, newest.At
-		} else {
-			work.Task = last
-		}
-		if count > 0 && sc.TurnAt.After(at) {
-			at = sc.TurnAt
-		}
-		return work, at
 	}
 	return tmux.BackgroundWork{}, time.Time{}
+}
+
+// inFlightOf is inFlight for one kind, whatever else is pending: evidence for
+// one kind (a roster row is an agent) must not be judged by the item that
+// wins display precedence.
+func (sc transcriptBackgroundScan) inFlightOf(kind string) (tmux.BackgroundWork, time.Time, bool) {
+	var newest *transcriptBackgroundTask
+	for idx := range sc.Pending {
+		if sc.Pending[idx].Kind == kind {
+			newest = &sc.Pending[idx]
+		}
+	}
+	count, last := 0, ""
+	switch kind {
+	case tmux.BackgroundKindWorkflow:
+		count, last = sc.TurnWorkflows, sc.LastWorkflow
+	case tmux.BackgroundKindAgent:
+		count, last = sc.TurnAgents, sc.LastAgent
+	}
+	if newest == nil && count == 0 {
+		return tmux.BackgroundWork{}, time.Time{}, false
+	}
+	work := tmux.BackgroundWork{Kind: kind, Source: "transcript"}
+	if work.Watching() {
+		work.Count = sc.passiveCount()
+	}
+	var at time.Time
+	if newest != nil {
+		work.Task, at = newest.Name, newest.At
+	} else {
+		work.Task = last
+	}
+	if count > 0 && sc.TurnAt.After(at) {
+		at = sc.TurnAt
+	}
+	return work, at, true
 }
 
 // mergeBackgroundWork applies the merge rule (see the file comment). pane is
@@ -589,7 +603,19 @@ func mergeBackgroundWork(pane tmux.BackgroundWork, sc transcriptBackgroundScan, 
 	}
 	if pane.InFlight() && scOK && pane.Steps == 0 && sc.awaitedLineStale(pane.Kind) {
 		// The Waiting line outlived its work: Claude Code counted it done.
-		pane = tmux.BackgroundWork{}
+		// The roster rows are separate evidence and are judged below.
+		pane = tmux.BackgroundWork{RosterAgents: pane.RosterAgents}
+	}
+	if scOK && pane.RosterAgents > 0 && !pane.Running() {
+		// A roster row stays drawn after its agent finished, so the pane alone
+		// proves nothing. The transcript separates the two: a finished agent
+		// has its task-notification there and is no longer pending. A row beside
+		// a still-pending agent is a live sighting of that agent, which keeps
+		// the transcript hold (bgWorkPaneSeenAt) fresh while the row is drawn.
+		if tx, _, ok := sc.inFlightOf(tmux.BackgroundKindAgent); ok {
+			tx.Source = "pane+transcript"
+			return tx, true
+		}
 	}
 	if scOK {
 		tx, at := sc.inFlight()
@@ -772,7 +798,36 @@ func transcriptBackgroundScanFor(inst *Instance) (transcriptBackgroundScan, bool
 	if err != nil {
 		return transcriptBackgroundScan{}, false
 	}
+	if sc.HandedOff && inst.followContinuedInFromScan(path) {
+		// Rebound: the dead transcript says nothing about the live turn.
+		if sc, err = turnFacts.Background(inst.backgroundTranscriptPath()); err != nil {
+			return transcriptBackgroundScan{}, false
+		}
+	}
 	return sc, true
+}
+
+// followContinuedInFromScan rebinds inst after the status scan found path
+// ending in a continued-in handoff, and reports whether the binding moved.
+// The handoff's supervisor fires no hooks, so this is the only path that
+// rebinds a session nobody restarts. The flag rides on the cached tail scan,
+// so a poll pays nothing extra; a refused follow (unowned id, foreign or
+// missing successor) is retried once per backgroundTranscriptRetry, not on
+// every poll. Called without i.mu: the chain walk reads transcripts.
+func (i *Instance) followContinuedInFromScan(path string) bool {
+	now := time.Now()
+	i.mu.Lock()
+	if i.continuedInTriedPath == path && now.Sub(i.continuedInTriedAt) < backgroundTranscriptRetry {
+		i.mu.Unlock()
+		return false
+	}
+	i.continuedInTriedPath, i.continuedInTriedAt = path, now
+	before := i.ClaudeSessionID
+	i.mu.Unlock()
+	i.followClaudeContinuedIn()
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.ClaudeSessionID != before
 }
 
 // backgroundTranscriptRetry bounds how often an unresolvable transcript path

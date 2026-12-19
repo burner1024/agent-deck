@@ -72,6 +72,7 @@ func (l *executorFakeLifecycle) StartTarget(_ context.Context, _ *Instance, plan
 }
 
 type executorFakeObserver struct {
+	t        *testing.T
 	calls    int
 	err      error
 	evidence *CrossHarnessTargetEvidence
@@ -85,7 +86,11 @@ func (o *executorFakeObserver) ObserveTarget(_ context.Context, target *Instance
 	if o.evidence != nil {
 		return *o.evidence, nil
 	}
-	return CrossHarnessTargetEvidence{InstanceID: target.ID, Tool: expected.Tool, SessionID: "fresh-codex-thread", Ready: true, Evidence: "fake"}, nil
+	const id = "019f0000-0000-7000-8000-000000000022"
+	if o.t != nil && expected.Tool == "codex" {
+		ownedCodexRollout(o.t, target, id)
+	}
+	return CrossHarnessTargetEvidence{InstanceID: target.ID, Tool: expected.Tool, SessionID: id, Ready: true, Evidence: "fake"}, nil
 }
 
 func seededCrossHarnessExecutorSource(t *testing.T) (*UserConfig, *Instance) {
@@ -122,7 +127,7 @@ func TestExecuteCrossHarnessSwitch_RefusesWithoutAuthoritativeOwnershipBeforeSta
 	store := &executorFakeStore{targets: map[string]*Instance{}}
 	lifecycle := &executorFakeLifecycle{}
 	_, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, SourceSnapshot: &SwitchSourceSnapshot{}}, CrossHarnessSwitchDependencies{
-		Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{},
+		Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t},
 	})
 	if err == nil || !strings.Contains(err.Error(), "management-unknown") || len(store.targets) != 0 || lifecycle.calls != 0 {
 		t.Fatalf("missing ownership authority staged or launched: err=%v targets=%#v lifecycle=%d", err, store.targets, lifecycle.calls)
@@ -133,7 +138,7 @@ func TestExecuteCrossHarnessSwitch_CreateFailureLeavesSourceUntouched(t *testing
 	cfg, source := seededCrossHarnessExecutorSource(t)
 	before := identityForInstance(source)
 	store := &executorFakeStore{targets: map[string]*Instance{}, createErr: errors.New("create failed")}
-	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{}, SourceOwnership: executorSourceOwnership()})
+	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{t: t}, SourceOwnership: executorSourceOwnership()})
 	if err == nil || result == nil || result.Target != nil || identityForInstance(source) != before || len(store.targets) != 0 {
 		t.Fatalf("create failure mutated source or retained a target: result=%#v err=%v source=%#v", result, err, source)
 	}
@@ -142,7 +147,7 @@ func TestExecuteCrossHarnessSwitch_CreateFailureLeavesSourceUntouched(t *testing
 func TestExecuteCrossHarnessSwitch_LoadFailureReturnsResultWithoutTarget(t *testing.T) {
 	cfg, source := seededCrossHarnessExecutorSource(t)
 	store := &executorFakeStore{targets: map[string]*Instance{}, loadErr: errors.New("load failed")}
-	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{}, SourceOwnership: executorSourceOwnership()})
+	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: &executorFakeLifecycle{}, Observer: &executorFakeObserver{t: t}, SourceOwnership: executorSourceOwnership()})
 	if err == nil || result == nil || result.Target != nil || result.TargetCreated {
 		t.Fatalf("load failure result = %#v err=%v, want nil target without a commit", result, err)
 	}
@@ -154,7 +159,7 @@ func TestExecuteCrossHarnessSwitch_CancelBeforeLaunchLeavesSourceUntouched(t *te
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	lifecycle := &executorFakeLifecycle{}
-	_, err := ExecuteCrossHarnessSwitch(ctx, cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: &executorFakeStore{targets: map[string]*Instance{}}, Lifecycle: lifecycle, Observer: &executorFakeObserver{}, SourceOwnership: executorSourceOwnership()})
+	_, err := ExecuteCrossHarnessSwitch(ctx, cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: &executorFakeStore{targets: map[string]*Instance{}}, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t}, SourceOwnership: executorSourceOwnership()})
 	if !errors.Is(err, context.Canceled) || lifecycle.calls != 0 || identityForInstance(source) != before {
 		t.Fatalf("cancelled switch launched or mutated source: err=%v calls=%d source=%#v", err, lifecycle.calls, source)
 	}
@@ -166,7 +171,7 @@ func TestExecuteCrossHarnessSwitch_SuccessPersistsReadyTarget(t *testing.T) {
 	store := &executorFakeStore{targets: map[string]*Instance{}}
 	lifecycle := &executorFakeLifecycle{}
 	result, err := ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{
-		Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{}, SourceOwnership: executorSourceOwnership(),
+		Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t}, SourceOwnership: executorSourceOwnership(),
 	})
 	if err != nil || result == nil || !result.TargetCreated || !result.TargetStarted || !result.TargetReady || result.Pending || lifecycle.calls != 1 {
 		t.Fatalf("successful executor result = %#v err=%v lifecycle=%d", result, err, lifecycle.calls)
@@ -186,7 +191,7 @@ func TestExecuteCrossHarnessSwitch_SuccessPersistsReadyTarget(t *testing.T) {
 		t.Fatal(pathErr)
 	}
 	journal, journalErr := loadCrossHarnessJournal(journalPath)
-	if journalErr != nil || journal == nil || journal.State != crossHarnessReady || journal.NativeSessionID != "fresh-codex-thread" {
+	if journalErr != nil || journal == nil || journal.State != crossHarnessReady || journal.NativeSessionID != "019f0000-0000-7000-8000-000000000022" {
 		t.Fatalf("ready journal = %#v err=%v", journal, journalErr)
 	}
 }
@@ -218,7 +223,7 @@ func TestExecuteCrossHarnessSwitch_RejectsWrongEvidenceAndConfigDrift(t *testing
 	}
 	// An immutable journal cannot be resumed with a different configured home.
 	cfg.Profiles["work"] = ProfileSettings{Codex: ProfileCodexSettings{ConfigDir: filepath.Join(t.TempDir(), "different-home")}}
-	_, err = ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{}, SourceOwnership: executorSourceOwnership()})
+	_, err = ExecuteCrossHarnessSwitch(context.Background(), cfg, source, CrossHarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}}, CrossHarnessSwitchDependencies{Store: store, Lifecycle: lifecycle, Observer: &executorFakeObserver{t: t}, SourceOwnership: executorSourceOwnership()})
 	if err == nil || lifecycle.calls != 1 {
 		t.Fatalf("config drift was allowed to re-resolve/replay target: err=%v calls=%d", err, lifecycle.calls)
 	}

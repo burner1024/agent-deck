@@ -447,6 +447,11 @@ func SetField(inst *Instance, field, value string, extraArgsTokens []string) (ol
 		if err != nil {
 			return oldValue, nil, err
 		}
+		if normalized != "" {
+			if err := inst.validateCodexBinding(normalized); err != nil {
+				return oldValue, nil, &MutationError{Field: field, Msg: err.Error()}
+			}
+		}
 		inst.withWriteLock(func() {
 			inst.CodexSessionID = normalized
 			inst.CodexDetectedAt = time.Now()

@@ -20,9 +20,12 @@ import (
 // The live rollout is therefore resolved, read-only, on every call, and only
 // ever to this session's own thread:
 //
+// Each candidate must identify this session in its opening instructions
+// and match its working directory. In order of preference:
+//
 //  1. the exact rollout of the stored id, when it is not a sub-agent thread;
 //  2. else the thread the pane's own Codex process holds open
-//     (LiveCodexThreadID), when its rollout is a user thread;
+//     (LiveCodexUserThreadID), when its rollout is a user thread;
 //  3. else the one user-thread rollout (session_meta thread_source "user",
 //     no parent thread, not `codex exec`) whose cwd is the session's working
 //     directory, written since the session was created, not bound to another
@@ -68,7 +71,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, bool) {
 		return codexRolloutHead{}, false
 	}
 	p := head.Payload
-	sub := p.ThreadSource == "subagent" || p.ParentThreadID != "" || bytes.Contains(p.Source, []byte(`"subagent"`))
+	sub := p.ThreadSource == "guardian_review" || p.ThreadSource == "subagent" || p.ParentThreadID != "" || bytes.Contains(p.Source, []byte(`"subagent"`))
 	var source string
 	_ = json.Unmarshal(p.Source, &source)
 	user := !sub && p.ThreadSource == "user" && source != "exec"
@@ -187,12 +190,12 @@ func CodexLiveRolloutPath(inst *Instance, peers []*Instance) string {
 	}
 	home := CodexHomeDirForInstance(inst)
 	if p := codexRolloutPathInHome(inst.CodexSessionID, home); p != "" {
-		if head, ok := readCodexRolloutHead(p); !ok || !head.Subagent {
+		if inst.validateCodexBinding(inst.CodexSessionID) == nil {
 			return p
 		}
 	}
 	owned := codexThreadsOwnedByPeers(inst, peers)
-	if live := inst.LiveCodexThreadID(); live != "" && !owned[live] {
+	if live := inst.LiveCodexUserThreadID(); live != "" && !owned[live] {
 		if p := codexRolloutPathInHome(live, home); p != "" {
 			if head, ok := readCodexRolloutHead(p); ok && head.UserThread {
 				return p
@@ -204,7 +207,7 @@ func CodexLiveRolloutPath(inst *Instance, peers []*Instance) string {
 	}
 	var refs []codexRolloutCandidate
 	for _, c := range codexUserRolloutsForCwd(home, inst.EffectiveWorkingDir(), inst.CreatedAt, owned) {
-		if rolloutReferencesThread(c.path, inst.CodexSessionID) {
+		if rolloutReferencesThread(c.path, inst.CodexSessionID) && inst.validateCodexBinding(c.id) == nil && codexRolloutPathInHome(c.id, home) == c.path {
 			refs = append(refs, c)
 		}
 	}
@@ -235,7 +238,9 @@ func TranscriptIDs(inst *Instance, peers []*Instance) []string {
 				add(head.ID)
 			}
 		}
-		add(inst.CodexSessionID)
+		if codexRolloutPathInHome(inst.CodexSessionID, inst.getCodexHomeDir()) == "" || inst.validateCodexBinding(inst.CodexSessionID) == nil {
+			add(inst.CodexSessionID)
+		}
 	case IsClaudeCompatible(inst.Tool):
 		add(inst.ClaudeSessionID)
 	}

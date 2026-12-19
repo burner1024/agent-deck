@@ -36,12 +36,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -49,6 +53,7 @@ import (
 type OpenCodeSSEStatus struct {
 	Status    string    // "running" or "waiting"
 	UpdatedAt time.Time // last time the stream confirmed this status
+	TurnID    string    // message ID (1.x) or execution event ID (2.x)
 }
 
 // SSETarget identifies one OpenCode instance's event server.
@@ -104,10 +109,14 @@ func openCodeSharedServiceSource(svc openCodeService, sessionID string) openCode
 
 // OpenCodeSSEWatcher manages SSE connections to OpenCode instances.
 type OpenCodeSSEWatcher struct {
-	mu       sync.Mutex
-	conns    map[string]*openCodeSSEConn // instance ID -> active connection
-	statuses map[string]*OpenCodeSSEStatus
-	onChange func() // optional TUI refresh callback
+	// lifecycle serializes cancellation and joins without holding mu, which
+	// stream teardown also needs. Stop permanently closes this watcher.
+	lifecycle sync.Mutex
+	stopped   bool
+	mu        sync.Mutex
+	conns     map[string]*openCodeSSEConn // instance ID -> active connection
+	statuses  map[string]*OpenCodeSSEStatus
+	onChange  func() // optional TUI refresh callback
 
 	// parents caches 2.x session -> parent session lookups. A link never
 	// changes, so every stream on the shared service reuses an answer, and
@@ -126,6 +135,7 @@ type openCodeSSEConn struct {
 	port      int
 	sessionID string
 	cancel    context.CancelFunc
+	done      chan struct{}
 }
 
 // NewOpenCodeSSEWatcher creates a watcher. onChange (may be nil) is invoked
@@ -144,8 +154,12 @@ func NewOpenCodeSSEWatcher(onChange func()) *OpenCodeSSEWatcher {
 // connections for new targets (or targets whose port changed after a restart)
 // and tears down connections for instances no longer present.
 func (w *OpenCodeSSEWatcher) Sync(targets []SSETarget) {
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
+	if w.stopped {
+		return
+	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	want := make(map[string]SSETarget, len(targets))
 	for _, t := range targets {
@@ -156,21 +170,34 @@ func (w *OpenCodeSSEWatcher) Sync(targets []SSETarget) {
 		want[t.InstanceID] = t
 	}
 
+	var removed []*openCodeSSEConn
 	for id, conn := range w.conns {
 		if t, ok := want[id]; !ok || t.Port != conn.port || t.sessionID != conn.sessionID {
 			conn.cancel()
+			removed = append(removed, conn)
 			delete(w.conns, id)
 			delete(w.statuses, id)
+			forgetOpenCodeStreamRoots(id)
 		}
 	}
+	w.mu.Unlock()
+	for _, conn := range removed {
+		<-conn.done
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
 	for id, t := range want {
 		if _, ok := w.conns[id]; ok {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		w.conns[id] = &openCodeSSEConn{port: t.Port, sessionID: t.sessionID, cancel: cancel}
-		go w.run(ctx, id, t.eventSource())
+		conn := &openCodeSSEConn{port: t.Port, sessionID: t.sessionID, cancel: cancel, done: make(chan struct{})}
+		w.conns[id] = conn
+		go func() {
+			defer close(conn.done)
+			w.run(ctx, id, t.eventSource())
+		}()
 	}
 }
 
@@ -205,14 +232,25 @@ func (w *OpenCodeSSEWatcher) GetStatus(instanceID string) *OpenCodeSSEStatus {
 	return &cp
 }
 
-// Stop tears down all connections.
+// Stop cancels and joins all connections, including their proof revocation.
 func (w *OpenCodeSSEWatcher) Stop() {
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
+	w.stopped = true
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	var removed []*openCodeSSEConn
 	for id, conn := range w.conns {
 		conn.cancel()
+		removed = append(removed, conn)
 		delete(w.conns, id)
+		delete(w.statuses, id)
+		forgetOpenCodeStreamRoots(id)
 	}
+	w.mu.Unlock()
+	for _, conn := range removed {
+		<-conn.done
+	}
+	w.client.CloseIdleConnections()
 }
 
 // run maintains one instance's stream with reconnect + exponential backoff.
@@ -233,10 +271,12 @@ func (w *OpenCodeSSEWatcher) run(ctx context.Context, instanceID string, resolve
 		if gotData {
 			backoff = time.Second
 		}
+		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(backoff):
+		case <-timer.C:
 		}
 		if backoff *= 2; backoff > maxBackoff {
 			backoff = maxBackoff
@@ -247,10 +287,23 @@ func (w *OpenCodeSSEWatcher) run(ctx context.Context, instanceID string, resolve
 // openCodeEvent is the SSE payload shape (verified against the OpenCode
 // server's OpenAPI doc: Event.session.status / Event.session.idle).
 type openCodeEvent struct {
+	ID         string `json:"id"`
 	Type       string `json:"type"`
 	Properties struct {
 		SessionID string `json:"sessionID"`
-		Status    struct {
+		// Info is the message on message.updated, and the session on
+		// session.created and session.updated, where a sub-agent session has a
+		// parentID.
+		Info struct {
+			ID        string `json:"id"`
+			SessionID string `json:"sessionID"`
+			ParentID  string `json:"parentID"`
+			Role      string `json:"role"`
+			Time      struct {
+				Created int64 `json:"created"`
+			} `json:"time"`
+		} `json:"info"`
+		Status struct {
 			Type string `json:"type"` // "idle" | "busy" | "retry"
 		} `json:"status"`
 	} `json:"properties"`
@@ -263,6 +316,19 @@ type openCodeEvent struct {
 // stream connects to /event and consumes it until error or cancellation.
 // Returns true if any data was received (resets the caller's backoff).
 func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src openCodeEventSource) bool {
+	// TUI and notification watchers elect one writer per child across
+	// processes. Only the lock owner subscribes or revokes durable proof;
+	// a competing watcher retries through run's existing backoff.
+	owner, err := lockOpenCodeObservation(instanceID)
+	if err != nil {
+		sessionLog.Warn("opencode_sse_ownership_failed", slog.String("instance_id", instanceID), slog.String("error", err.Error()))
+		return false
+	}
+	if owner == nil {
+		return false
+	}
+	// Closing the descriptor releases the advisory lock after all writes.
+	defer owner.Close()
 	base := src.base
 
 	// Track busy-ness per OpenCode session on this server: subagent/child
@@ -302,9 +368,27 @@ func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src 
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
+	// Subscribe before proving an empty history: a turn during the snapshot
+	// remains buffered in this connection rather than disappearing in the gap.
+	streamID := time.Now().UTC().Format(time.RFC3339Nano)
+	w.observeOpenCodeTurn(ctx, instanceID, streamID, true, nil)
+	if len(busy) > 0 {
+		w.observeOpenCodeTurn(ctx, instanceID, streamID, false, func(obs *openCodeTurnObservation) { obs.Ran = true })
+	}
+	defer func() {
+		// Cancellation forbids ordinary observations, but the owner must
+		// revoke proof before releasing its lock, even on cancellation.
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		revokeOpenCodeBootProof(instanceID)
+	}()
 	if src.sessionID != "" {
 		seed()
+		if len(busy) > 0 {
+			w.observeOpenCodeTurn(ctx, instanceID, streamID, false, func(obs *openCodeTurnObservation) { obs.Ran = true })
+		}
 	}
+	w.seedOpenCodeFreshStart(ctx, instanceID, streamID, src)
 
 	if src.sessionID != "" {
 		sessionLog.Debug("opencode_sse_connected",
@@ -325,6 +409,7 @@ func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src 
 			continue
 		}
 		gotData = true
+		w.observeOpenCodeTurn(ctx, instanceID, streamID, false, nil)
 		// A counted sub-agent that is aborted, deleted or dies may never
 		// send its turn ending, and the stream's own traffic keeps the status
 		// fresh, so busy sessions are checked against session.active now and
@@ -352,6 +437,17 @@ func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src 
 				w.touch(ctx, instanceID)
 				continue
 			}
+			if strings.HasPrefix(ev.Type, "session.execution.") {
+				w.observeOpenCodeTurn(ctx, instanceID, streamID, false, func(obs *openCodeTurnObservation) {
+					obs.Ran = true
+					if ev.Type == "session.execution.started" {
+						obs.Running = true
+					}
+					if ev.ID != "" {
+						obs.TurnID = ev.ID
+					}
+				})
+			}
 			w.setStatus(ctx, instanceID, busyStatus(busy))
 			if ev.Data.SessionID == src.sessionID && !busy[src.sessionID] && len(busy) > 0 {
 				// The bound turn ended with sub-agents still counted: check
@@ -361,10 +457,36 @@ func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src 
 			}
 			continue
 		}
+		// The 1.x stream is the child's own: the root sessions it names are the
+		// ones the child may be bound to (see opencode_stream.go).
+		if root, ok := openCodeStreamRoot(ev); ok {
+			noteOpenCodeStreamRoot(instanceID, src.port, root, time.Now())
+		}
 		switch ev.Type {
+		case "message.updated":
+			info := ev.Properties.Info
+			if info.ID != "" && info.SessionID != "" && (info.Role == "user" || info.Role == "assistant") {
+				w.observeOpenCodeTurn(ctx, instanceID, streamID, false, func(obs *openCodeTurnObservation) {
+					if info.Role == "user" {
+						// Summary updates repeat the user message after idle.
+						// Compare user identities, not the latest assistant ID.
+						if info.ID == obs.UserID || (obs.UserCreated > 0 && info.Time.Created <= obs.UserCreated) {
+							return
+						}
+						obs.UserID, obs.UserCreated = info.ID, info.Time.Created
+						obs.Running = true
+					}
+					// A real message establishes observation even when the
+					// fresh-start token was spent before the history seed.
+					obs.TurnID, obs.Ran, obs.Ready = info.ID, true, true
+				})
+			}
+			w.touch(ctx, instanceID)
+			continue
 		case "session.status":
 			switch ev.Properties.Status.Type {
 			case "busy", "retry":
+				w.observeOpenCodeTurn(ctx, instanceID, streamID, false, func(obs *openCodeTurnObservation) { obs.Ran = true })
 				// retry = provider call being retried; still working, no
 				// input needed, so it maps to running rather than waiting.
 				busy[ev.Properties.SessionID] = true
@@ -385,6 +507,29 @@ func (w *OpenCodeSSEWatcher) stream(ctx context.Context, instanceID string, src 
 		}
 	}
 	return gotData
+}
+
+func lockOpenCodeObservation(id string) (*os.File, error) {
+	path, err := runtimeTokenPath(openCodeTurnDir, id, ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("resolve OpenCode observation lock: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create OpenCode observation directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open OpenCode observation lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		// No state was written; closing a contended lock needs no recovery.
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("lock OpenCode observation: %w", err)
+	}
+	return f, nil
 }
 
 // applySharedServiceEvent folds one 2.x event for the bound session or one of
@@ -692,7 +837,7 @@ func (w *OpenCodeSSEWatcher) reconcileShared(ctx context.Context, instanceID str
 
 // setStatus records a derived status and fires onChange on transitions.
 // ctx is the connection's context: Sync cancels a replaced connection under
-// w.mu without waiting for its stream, so a late write from it is dropped here.
+// w.mu, then joins it outside that mutex. Late status writes are dropped here.
 func (w *OpenCodeSSEWatcher) setStatus(ctx context.Context, instanceID, status string) {
 	w.mu.Lock()
 	if ctx.Err() != nil {
@@ -701,7 +846,17 @@ func (w *OpenCodeSSEWatcher) setStatus(ctx context.Context, instanceID, status s
 	}
 	prev := w.statuses[instanceID]
 	changed := prev == nil || prev.Status != status
-	w.statuses[instanceID] = &OpenCodeSSEStatus{Status: status, UpdatedAt: time.Now()}
+	obs := readOpenCodeTurn(instanceID)
+	running := status == "running"
+	if obs.Running != running || (!running && obs.CompletedID != obs.TurnID) {
+		obs.Running = running
+		if !running {
+			obs.CompletedID = obs.TurnID
+		}
+		obs.ObservedAt = time.Now()
+		writeTokenFile(openCodeTurnDir, instanceID, ".json", obs)
+	}
+	w.statuses[instanceID] = &OpenCodeSSEStatus{Status: status, UpdatedAt: time.Now(), TurnID: obs.TurnID}
 	onChange := w.onChange
 	w.mu.Unlock()
 	w.writes.Add(1)
@@ -716,6 +871,7 @@ func (w *OpenCodeSSEWatcher) touch(ctx context.Context, instanceID string) {
 	w.mu.Lock()
 	if s, ok := w.statuses[instanceID]; ok && ctx.Err() == nil {
 		s.UpdatedAt = time.Now()
+		s.TurnID = readOpenCodeTurn(instanceID).TurnID
 	}
 	w.mu.Unlock()
 	w.writes.Add(1)

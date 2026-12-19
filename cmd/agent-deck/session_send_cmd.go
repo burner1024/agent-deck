@@ -159,10 +159,9 @@ func handleSessionSend(profile string, args []string) {
 		fmt.Println("  the first send_id with idempotent_replay=true and queues nothing, for 7 days after that send")
 		fmt.Println("  ends, even past a budget spent since. Retry a send whose reply was lost without typing it")
 		fmt.Println("  twice. The same key with another target, text or delivery option is refused.")
-		fmt.Println("Claude sends to Claude or Codex start with [agent-deck from:<your session id>]")
-		fmt.Println("  and route replies to your inbox. Codex requires a verified sender pane,")
-		fmt.Println("  an accepted local turn and notify. Pi-to-Pi and Pi-to-Claude")
-		fmt.Println("  sends include the same source id, but require an explicit session send reply.")
+		fmt.Println("Sends into Claude and Pi-to-Pi include the sender ID. Claude-to-Codex tagging")
+		fmt.Println("  requires a verified sender pane, accepted local turn and notify for replies.")
+		fmt.Println("  Claude senders also get automatic replies from Claude; other senders need an explicit reply.")
 		fmt.Println("  --no-tag or [send] tag_sends = false turns it off. Slash commands, --draft,")
 		fmt.Println("  heartbeats and Pi !/!! shell commands are never tagged. --json reports tagged.")
 		fmt.Println("--image: Claude Code and Gemini receive @path; Codex takes images only at launch (-i), so a")
@@ -326,8 +325,14 @@ func handleSessionSend(profile string, args []string) {
 		callerPaneSession(storage.Profile()) != senderID {
 		senderID = ""
 	}
+	tagSender := senderID
+	if tagSender == "" {
+		// Outside a session: a script's send (unit, cron, --source) is
+		// tagged with its source; a person at a shell stays untagged.
+		tagSender = scriptedSendSender(triggers.Resolve(*sourceFlag, "", triggers.OSEnv()))
+	}
 	message, tagged := tagSendMessage(message, sendTagInputs{
-		senderID:   senderID,
+		senderID:   tagSender,
 		senderTool: sendSenderTool(senderID, instances),
 		targetID:   inst.ID,
 		targetTool: inst.Tool,

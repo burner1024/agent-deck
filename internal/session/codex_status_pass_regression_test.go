@@ -17,6 +17,7 @@ import (
 func statusPassFixture(t *testing.T, n int) (string, string) {
 	t.Helper()
 	resetCodexOwnershipCache(t)
+	useProcessTableFromPS(t) // its fake ps answers pid 1 as the only process
 	dir := t.TempDir()
 	t.Setenv("CODEX_HOME", dir)
 	t.Setenv("STATUS_FIXTURE", dir)
@@ -124,7 +125,9 @@ func TestStatusPassRefreshDoesNotBlockReadersOrRotation(t *testing.T) {
 			known.CodexSessionID = "old"
 			known.hookStatus = "running"
 			known.hookLastUpdate = time.Now()
-			known.hookSessionID = "rotated-from-hook"
+			rotated := uniqueSID(t)
+			ownedCodexRollout(t, known, rotated)
+			known.hookSessionID = rotated
 			updated := make(chan struct{})
 			var knownErr error
 			go func() { knownErr = pass.UpdateStatus(known); close(updated) }()
@@ -152,11 +155,11 @@ func TestStatusPassRefreshDoesNotBlockReadersOrRotation(t *testing.T) {
 			}
 			// All workers are joined even on the failing implementation.
 			known.mu.Lock()
-			if known.CodexSessionID != "rotated-from-hook" {
+			if known.CodexSessionID != rotated {
 				t.Error("hook ID was not discovered")
 			}
 			known.mu.Unlock()
-			if socket == "slow" && !bootstrap.codexExclusions(&pass)["rotated-from-hook"] {
+			if socket == "slow" && !bootstrap.codexExclusions(&pass)[rotated] {
 				t.Error("refresh overwrote concurrent authoritative publication")
 			}
 		})
@@ -215,7 +218,9 @@ func TestStatusPassKnownEnvironmentRotation(t *testing.T) {
 	if err := first.UpdateStatus(inst); err != nil {
 		t.Fatal(err)
 	}
-	writeID("new-authoritative-id")
+	rotated := uniqueSID(t)
+	ownedCodexRollout(t, inst, rotated)
+	writeID(rotated)
 	start := time.Now()
 	// The existing positive tmux environment TTL is 30s. Poll normally until
 	// that cache and the 2s metadata cadence allow the new authoritative ID.
@@ -225,7 +230,7 @@ func TestStatusPassKnownEnvironmentRotation(t *testing.T) {
 		if err := pass.UpdateStatus(inst); err != nil {
 			t.Fatal(err)
 		}
-		if inst.CodexSessionID == "new-authoritative-id" {
+		if inst.CodexSessionID == rotated {
 			t.Logf("cached authoritative rotation discovered after %s", time.Since(start))
 			return
 		}

@@ -121,6 +121,7 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	// it carried had already been written here and stuck, flipping this
 	// instance's status. See the candidate_has_no_conversation_data branch.
 	prevHookStatus, prevHookEvent, prevHookLastUpdate := i.hookStatus, i.hookEvent, i.hookLastUpdate
+	prevHookReceivedAt := i.hookReceivedAt
 	prevStartedGen, prevCompletedGen := i.codexStartedGeneration, i.codexCompletedGeneration
 	prevStartedSID, prevCompletedSID := i.codexStartedSessionID, i.codexCompletedSessionID
 	// rejected tracks whether this event was rolled back by restoreHook below.
@@ -131,6 +132,7 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	restoreHook := func() {
 		rejected = true
 		i.hookStatus, i.hookEvent, i.hookLastUpdate = prevHookStatus, prevHookEvent, prevHookLastUpdate
+		i.hookReceivedAt = prevHookReceivedAt
 		i.codexStartedGeneration, i.codexCompletedGeneration = prevStartedGen, prevCompletedGen
 		i.codexStartedSessionID, i.codexCompletedSessionID = prevStartedSID, prevCompletedSID
 		i.codexInvalidatingGeneration = prevInvalidatingGen
@@ -151,11 +153,13 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	// Detect whether this is genuinely new data (newer timestamp than last seen).
 	// Only reset acknowledgment on new events — not on re-application of the same
 	// stale hook file, which would undo the user's intentional acknowledge.
-	isNewEvent := status.UpdatedAt.After(i.hookLastUpdate)
+	isNewEvent := hookIdentityTime(status.UpdatedAt, status.ReceivedAt).
+		After(hookIdentityTime(i.hookLastUpdate, i.hookReceivedAt))
 
 	i.hookStatus = status.Status
 	i.hookEvent = status.Event
 	i.hookLastUpdate = status.UpdatedAt
+	i.hookReceivedAt = status.ReceivedAt
 	i.setCodexGenerationEvidence(status)
 
 	// Permission-type events are always attention-needed, even if the user
@@ -389,7 +393,12 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 			})
 			return
 		}
-		_ = i.bindCodexSessionFromHook(sessionID, status.Event)
+		if err := i.bindCodexSessionFromHook(sessionID, status.Event); err != nil {
+			restoreHook()
+			_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
+				InstanceID: i.ID, Tool: i.Tool, Action: "reject", Source: hookSource, OldID: i.CodexSessionID, Candidate: sessionID, HookEvent: status.Event, Reason: "binding_failed",
+			})
+		}
 	case i.Tool == "gemini":
 		if sessionID == i.GeminiSessionID {
 			return
@@ -411,6 +420,9 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 // codex_session_id immediately, instead of reloading the stale row and
 // clobbering the in-memory mutation on the next save cycle.
 func (i *Instance) bindCodexSessionFromHook(sessionID, hookEvent string) error {
+	if err := i.validateCodexBinding(sessionID); err != nil {
+		return err
+	}
 	sessionLog.Debug("codex_session_update_from_hook",
 		slog.String("old_id", i.CodexSessionID),
 		slog.String("new_id", sessionID),
@@ -631,6 +643,7 @@ func (i *Instance) clearHookStatus(keepCleanExit bool) (kept bool) {
 	i.noteAgentActivityLocked(i.hookLastUpdate)
 	i.hookStatus = ""
 	i.hookLastUpdate = time.Time{}
+	i.hookReceivedAt = time.Time{}
 	i.mu.Unlock()
 	// Flush BEFORE removing the file below, bypassing the write throttle —
 	// this evidence has no other way to survive. Outside i.mu: the SQLite
@@ -999,7 +1012,7 @@ func (i *Instance) SyncSessionIDsFromTmux() {
 		i.OpenCodeSessionID = id
 	}
 
-	if id, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && id != "" {
+	if id, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && id != "" && i.validateCodexBinding(id) == nil {
 		i.CodexSessionID = id
 		i.recordCodexOwnership(id)
 	}
@@ -1253,7 +1266,7 @@ func (i *Instance) applyHookSessionIDLocked() {
 			i.markClaudeSessionIDVerified()
 		}
 	case IsCodexCompatible(i.Tool):
-		if i.hookSessionID != i.CodexSessionID {
+		if i.hookSessionID != i.CodexSessionID && i.validateCodexBinding(i.hookSessionID) == nil {
 			i.CodexSessionID = i.hookSessionID
 			i.recordCodexOwnership(i.CodexSessionID)
 			i.CodexDetectedAt = time.Now()

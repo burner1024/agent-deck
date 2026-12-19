@@ -33,6 +33,7 @@ type rowToolData struct {
 	statedb.ToolDataBlob
 
 	OpenCodeSessionLocation   openCodeSessionLocation `json:"opencode_session_location"`
+	OpenCodePort              int                     `json:"opencode_port"`
 	IdleTimeoutSecs           int64                   `json:"idle_timeout_secs"`
 	Favorite                  bool                    `json:"favorite"`
 	SubcommandPassthrough     bool                    `json:"subcommand_passthrough"`
@@ -60,6 +61,8 @@ type rowToolData struct {
 	GenericSessionLocation    string                  `json:"generic_session_location"`
 	LastActivityAt            int64                   `json:"last_activity_at"`
 	HookLag                   hookLagRecord           `json:"hook_lag"`
+	AcknowledgedHookTS        json.RawMessage         `json:"acknowledged_hook_ts"`
+	AcknowledgedOpenCode      json.RawMessage         `json:"acknowledged_opencode_updated"`
 	HermesDetectedAt          int64                   `json:"hermes_detected_at"`
 	KimiDetectedAt            int64                   `json:"kimi_detected_at"`
 	AntigravityAccount        bool                    `json:"antigravity_account"`
@@ -151,6 +154,9 @@ func applyRowToolData(d *InstanceData, r *statedb.InstanceRow) {
 		d.AutoLinkedChannels,
 		d.Color = v.Fields()
 	d.Sandbox = decodeSandboxConfig(sandboxJSON)
+	if v.OpenCodePort > 0 && v.OpenCodePort <= 65535 {
+		d.OpenCodePort = v.OpenCodePort
+	}
 
 	// ReadOpenCodeSessionDirFromToolData
 	if d.OpenCodeSessionID != "" && v.OpenCodeSessionLocation.SessionID == d.OpenCodeSessionID {
@@ -188,6 +194,12 @@ func applyRowToolData(d *InstanceData, r *statedb.InstanceRow) {
 	d.GenericSessionLocation = v.GenericSessionLocation
 	d.LastActivityAt = unixSecondsUTC(v.LastActivityAt)
 	d.HookLag = v.HookLag
+	if v.AcknowledgedHookTS != nil {
+		d.AcknowledgedHookTS = ReadAcknowledgedHookFromToolData(td)
+	}
+	if v.AcknowledgedOpenCode != nil {
+		d.AcknowledgedOpenCode = ReadAcknowledgedOpenCodeFromToolData(td)
+	}
 	d.HermesDetectedAt = unixSecondsUTC(v.HermesDetectedAt)
 	d.KimiDetectedAt = unixSecondsUTC(v.KimiDetectedAt)
 	// Legacy rows predate Antigravity account selection. A parent slot
@@ -259,6 +271,7 @@ func applyRowToolDataSlow(d *InstanceData, r *statedb.InstanceRow) {
 	d.Sandbox = decodeSandboxConfig(sandboxJSON)
 
 	d.OpenCodeSessionDir = ReadOpenCodeSessionDirFromToolData(r.ToolData, d.OpenCodeSessionID)
+	d.OpenCodePort = readOpenCodePortFromToolData(r.ToolData)
 	d.IdleTimeoutSecs = ReadIdleTimeoutSecsFromToolData(r.ToolData)
 	d.Favorite = ReadFavoriteFromToolData(r.ToolData)
 	d.SubcommandPassthrough = ReadSubcommandPassthroughFromToolData(r.ToolData)
@@ -285,6 +298,8 @@ func applyRowToolDataSlow(d *InstanceData, r *statedb.InstanceRow) {
 	d.GenericSessionLocation = genericScopeLocation(r.ToolData)
 	d.LastActivityAt = ReadLastActivityAtFromToolData(r.ToolData)
 	d.HookLag = ReadHookLagFromToolData(r.ToolData)
+	d.AcknowledgedHookTS = ReadAcknowledgedHookFromToolData(r.ToolData)
+	d.AcknowledgedOpenCode = ReadAcknowledgedOpenCodeFromToolData(r.ToolData)
 	d.DeepSeekTask = ReadDeepSeekTaskFromToolData(r.ToolData)
 	d.HermesSessionID = ReadHermesSessionIDFromToolData(r.ToolData)
 	d.HermesDetectedAt = ReadHermesDetectedAtFromToolData(r.ToolData)

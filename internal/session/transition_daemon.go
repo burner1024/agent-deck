@@ -77,6 +77,10 @@ type TransitionDaemon struct {
 	deskRunCommand     func(argv []string, payload []byte) (desknotify.CommandResult, error)
 
 	hookWatcher *StatusFileWatcher
+	// Only Run creates watchers. A diagnostic SyncOnce owns no streams.
+	openCodeWatchers  map[string]*OpenCodeSSEWatcher
+	openCodeHolds     map[string]map[string]time.Time
+	openCodePollTurns map[string]map[string]openCodePollTurn
 
 	storages map[string]*Storage
 
@@ -125,6 +129,9 @@ type TransitionDaemon struct {
 	// (issue #2481). Those turns are not journaled, so this is what tells a
 	// re-observation of the same turn from a new one.
 	lastSelfTurn map[string]TurnJournalEntry
+	// heldTurn marks a child whose last emitTurn held its turn for the final
+	// text (holdInterimTurn); confirmIdleExits reports its death as that turn.
+	heldTurn map[string]bool
 
 	// codexTurns is the per-(profile, child) memory of observed Codex runs
 	// that makes every real Codex turn end yield exactly one record
@@ -324,6 +331,7 @@ func NewTransitionDaemon() *TransitionDaemon {
 }
 
 func (d *TransitionDaemon) Run(ctx context.Context) error {
+	d.openCodeWatchers = make(map[string]*OpenCodeSSEWatcher)
 	d.ensureHookWatcher()
 	defer d.shutdown()
 
@@ -363,6 +371,7 @@ func (d *TransitionDaemon) Run(ctx context.Context) error {
 // until the next pass.
 func (d *TransitionDaemon) SyncOnce(_ context.Context) time.Duration {
 	profiles := profilesForTransitionDaemon()
+	d.pruneOpenCodeWatchers(profiles)
 	if len(profiles) == 0 {
 		return notifyPollSlow
 	}
@@ -740,6 +749,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 			d.passTmuxRefreshedAt = time.Now()
 		}
 	}
+	d.syncOpenCodeWatcher(profile, instances)
 
 	byID := make(map[string]*Instance, len(instances))
 	hookCandidates := make(map[string]hookTransitionCandidate, len(instances))
@@ -1225,6 +1235,11 @@ func (d *TransitionDaemon) seedTurnBaseline(profile string, byID map[string]*Ins
 		if _, known := seen[id]; known {
 			continue
 		}
+		if facts, ok := instanceTurnFacts(inst); ok && facts.FinalTextPending && !facts.Interrupted {
+			// A turn open across the restart (held for its final text): seeding
+			// its key would drop the record its end or its hold bound makes.
+			continue
+		}
 		signal := d.turnSignal(inst)
 		if lastTo, lastHash, ok := d.notifier.lastNotifiedTurn(id); ok && (lastTo != to || lastHash != signal) &&
 			!(attentionClass(lastTo) == attentionClass(to) && d.codexRunRecordCovers(inst, to)) {
@@ -1298,6 +1313,12 @@ func (d *TransitionDaemon) recordTerminalTurns(
 ) {
 	notifyEnabled := GetNotificationsSettings().GetTransitionEventsEnabled()
 	seen := d.turnBaseline(profile)
+	d.observeOpenCodePollTurns(profile, byID, statuses, time.Now())
+	for id := range d.openCodeHolds[profile] {
+		if !isRecordableTurnStatus(statuses[id]) {
+			delete(d.openCodeHolds[profile], id)
+		}
+	}
 
 	for id, to := range statuses {
 		var snap *HookStatus
@@ -1324,7 +1345,7 @@ func (d *TransitionDaemon) recordTerminalTurns(
 			}
 			pi, signal = &v, v.Signal
 		} else {
-			signal = transitionEventOutputHash(inst)
+			signal = d.openCodePollSignal(profile, inst, transitionEventOutputHash(inst))
 		}
 		key := to + "|" + signal
 		previous, known := seen[id]
@@ -1388,6 +1409,11 @@ func (d *TransitionDaemon) recordTerminalTurns(
 	for id := range seen {
 		if _, ok := statuses[id]; !ok {
 			delete(seen, id)
+		}
+	}
+	for id := range d.heldTurn {
+		if _, ok := statuses[id]; !ok {
+			delete(d.heldTurn, id)
 		}
 	}
 }
@@ -1703,6 +1729,12 @@ func (d *TransitionDaemon) ensureHookWatcher() {
 }
 
 func (d *TransitionDaemon) shutdown() {
+	// Stop joins every stream before storage and runtime proof are released.
+	for profile, watcher := range d.openCodeWatchers {
+		watcher.Stop()
+		delete(d.openCodeWatchers, profile)
+	}
+	d.openCodeWatchers = nil
 	if d.hookWatcher != nil {
 		d.hookWatcher.Stop()
 	}

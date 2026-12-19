@@ -30,7 +30,6 @@ func TestCodexSendWaitingOnBusyTurnDoesNotRefuseOtherSenders(t *testing.T) {
 	writeFile(t, filepath.Join(bin, "codex"), "#!/bin/sh\nwhile :; do printf '\\r• Working (3s • esc to interrupt)'; sleep 1; done\n", 0o700)
 	codexHome := filepath.Join(e.root, "codex")
 	e.env = append(e.env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "CODEX_HOME="+codexHome)
-	writeLegacyCodexRollout(t, codexHome, thread, "21")
 
 	var added struct {
 		ID string `json:"id"`
@@ -39,6 +38,7 @@ func TestCodexSendWaitingOnBusyTurnDoesNotRefuseOtherSenders(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.cli("add", "-t", "busy-codex", "-c", "codex", "--json", project)), &added); err != nil || added.ID == "" {
 		t.Fatalf("add: %v", err)
 	}
+	writeOwnedThread(t, codexHome, thread, "21", added.ID, project)
 	e.cli("session", "start", added.ID, "--json")
 	e.cli("session", "set", added.ID, "codex-session-id", thread)
 

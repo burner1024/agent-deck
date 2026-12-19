@@ -20,6 +20,7 @@ import (
 func psSnapshotFixture(t *testing.T, n int) (dir, calls string) {
 	t.Helper()
 	resetCodexOwnershipCache(t)
+	useProcessTableFromPS(t)
 	dir = t.TempDir()
 	t.Setenv("PS_FIXTURE", dir)
 	var names, table strings.Builder
@@ -107,11 +108,11 @@ func psSnapshotRows(t *testing.T, n int) ([]*Instance, []string) {
 	for j := range rows {
 		project := filepath.Join(t.TempDir(), fmt.Sprintf("project-%d", j))
 		rollouts[j] = fmt.Sprintf("019f0000-0000-7000-8000-%012d", 900000+j)
-		seedProjectRollout(t, codexHome, rollouts[j], project)
 		rows[j] = &Instance{ID: fmt.Sprintf("ps-%d", j), Tool: "codex", Status: StatusRunning,
 			ProjectPath: project, CreatedAt: time.Now().Add(-time.Hour),
 			CodexStartedAt: time.Now().Add(-time.Minute).UnixMilli(),
 			tmuxSession:    &tmux.Session{Name: fmt.Sprintf("agentdeck_ps_%d", j), Command: "codex"}}
+		ownedCodexRollout(t, rows[j], rollouts[j])
 	}
 	return rows, rollouts
 }

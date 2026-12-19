@@ -260,7 +260,7 @@ func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh boo
 					freshID := generateUUID()
 					i.ClaudeSessionID = freshID
 					i.markClaudeSessionIDVerified()
-					i.launchesFresh.Store(freshStartObservable(claudeCmd))
+					i.launchesFresh.Store(freshStartCommandObservable(claudeCmd))
 					return fmt.Sprintf(`%sexec %s%s --session-id "%s"%s`,
 						bashExportPrefix, execEnvPrefix, claudeCmd, freshID, extraFlags)
 				}
@@ -300,7 +300,7 @@ func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh boo
 				if q := shellescape.Quote(freshID); q != freshID {
 					sessionIDArg = q
 				}
-				i.launchesFresh.Store(freshStartObservable(claudeCmd))
+				i.launchesFresh.Store(freshStartCommandObservable(claudeCmd))
 				return fmt.Sprintf(
 					`%sexec %s%s --session-id %s%s`,
 					bashExportPrefix, execEnvPrefix, claudeCmd, sessionIDArg, extraFlags)
@@ -330,7 +330,7 @@ func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh boo
 		// #1815: minted here for this session — vouched ownership.
 		i.markClaudeSessionIDVerified()
 		// A startup query (#725) starts a turn at once: no boot at an empty prompt.
-		i.launchesFresh.Store(freshStartObservable(claudeCmd) && i.StartupQuery == "")
+		i.launchesFresh.Store(freshStartCommandObservable(claudeCmd) && i.StartupQuery == "")
 
 		// Startup query (#725, v1.7.67): appended as one shell-quoted
 		// positional arg so multi-word queries survive bash -c. Empty
@@ -392,8 +392,8 @@ func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh boo
 }
 
 // buildBashExportPrefix builds the export prefix used in bash -c commands.
-// Always exports AGENTDECK_INSTANCE_ID. CLAUDE_CONFIG_DIR is exported only
-// when the user has an explicit config_dir resolved for this instance AND
+// Always exports AGENTDECK_INSTANCE_ID and the owning tool.
+// CLAUDE_CONFIG_DIR is exported only when an explicit config_dir is resolved AND
 // skipConfigDirForCustomCommand is false; when that gate is open, a
 // prepared WorkerScratchConfigDir overrides the resolved value — same
 // priority as buildClaudeCommandWithMessage and buildClaudeResumeCommand.
@@ -411,6 +411,9 @@ func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh boo
 // in both cases there is no alias downstream to defer to.
 func (i *Instance) buildBashExportPrefix(skipConfigDirForCustomCommand bool) string {
 	prefix := fmt.Sprintf("export AGENTDECK_INSTANCE_ID=%s; export AGENTDECK_PROFILE=%s; ", shellescape.Quote(i.ID), shellescape.Quote(sessionProfileEnvValue()))
+	if toolExport := i.toolEnvExport(); toolExport != "" {
+		prefix += toolExport + "; "
+	}
 	i.configDirLeftToCommand = skipConfigDirForCustomCommand
 	if IsClaudeConfigDirExplicitForInstance(i) && !skipConfigDirForCustomCommand {
 		// Issue #922 (reporter @bautrey): see applyWorkerScratchOverride.
@@ -515,8 +518,8 @@ func resolvedProcessProfile() string {
 // could not tell which session it was in, and the identity block never
 // reached it. These pairs give it the same environment; the identity file is
 // written by the agent-deck that spawns the pane, so on a remote it is the
-// remote's own. A shell session running a custom command gets its account
-// only: its environment otherwise comes from its own command line. A wrapper
+// remote's own. A shell session running a custom command gets its tool and
+// account: its other values come from its command line. A wrapper
 // (`--wrapper`, or the tool's) owns the pane and already carries the account
 // export inside its `bash -c` (prepareCommand), so it gets nothing here.
 func (i *Instance) interactiveShellEnv() []string {
@@ -533,6 +536,8 @@ func (i *Instance) interactiveShellEnv() []string {
 			}
 			env = append(env, kv)
 		}
+	} else {
+		env = append(env, "AGENTDECK_TOOL="+i.Tool)
 	}
 	if i.Account != "" {
 		env = append(env, "AGENTDECK_ACCOUNT="+i.Account)
@@ -545,7 +550,8 @@ func (i *Instance) interactiveShellEnv() []string {
 	return env
 }
 
-// setInteractiveShellLaunchEnv hands interactiveShellEnv to tmux so the
+// setInteractiveShellLaunchEnv stamps every local pane's owning tool and
+// hands interactiveShellEnv to tmux so the
 // pane's shell is born with it (new-session -e) and nothing is typed into
 // the pane (#2817: every new shell visibly ran a long ` export AGENTDECK_*`
 // line). It must run right before each tmuxSession.Start, after
@@ -558,6 +564,9 @@ func (i *Instance) setInteractiveShellLaunchEnv() {
 	i.tmuxSession.LaunchEnv = nil
 	if i.shellEnvAtLaunch() {
 		i.tmuxSession.LaunchEnv = i.interactiveShellEnv()
+		if len(i.tmuxSession.LaunchEnv) == 0 {
+			i.tmuxSession.LaunchEnv = []string{"AGENTDECK_TOOL=" + i.Tool}
+		}
 	}
 }
 
@@ -1011,6 +1020,7 @@ func (i *Instance) buildGeminiCommand(baseCommand string) string {
 // Agent: opencode --agent name
 // Also sources .env files from [shell].env_files
 func (i *Instance) buildOpenCodeCommand(baseCommand string) string {
+	i.launchesFresh.Store(false)
 	if i.Tool != "opencode" {
 		return baseCommand
 	}
@@ -1023,6 +1033,7 @@ func (i *Instance) buildOpenCodeCommand(baseCommand string) string {
 		baseCommand = i.openCodePersistentCommand()
 	}
 	if cmd, ok := i.openCodeLauncher(baseCommand); ok {
+		i.launchesFresh.Store(openCodeFreshStartObservable(i, cmd))
 		var extraFlags string
 		if i.openCodeRejectsV1LaunchFlags() {
 			// V2 uses the shared service instead of a per-TUI --port server.
@@ -1311,6 +1322,9 @@ func (i *Instance) ResolvedCodexHome() string {
 // Resume: codex resume <session-id> or codex resume --last
 // Also sources .env files from [shell].env_files
 func (i *Instance) buildCodexCommand(baseCommand string) string {
+	// #2954: set by the fresh branch at the end, which starts a new
+	// conversation; the spawn records it (noteFreshStart).
+	i.launchesFresh.Store(false)
 	if !IsCodexCompatible(i.Tool) {
 		return baseCommand
 	}
@@ -1335,6 +1349,7 @@ func (i *Instance) buildCodexCommand(baseCommand string) string {
 	// get the full treatment regardless of their command name.
 	trimmed := strings.TrimSpace(baseCommand)
 	if i.Tool == "codex" && trimmed != "codex" && trimmed != "" {
+		i.launchesFresh.Store(i.CodexSessionID == "" && !i.IsForkAwaitingStart && codexFreshStartObservable(trimmed))
 		return envPrefix + trimmed
 	}
 	if codexHome := i.codexHomeToExport(); codexHome != "" {
@@ -1414,6 +1429,7 @@ func (i *Instance) buildCodexCommand(baseCommand string) string {
 			command, yoloFlag, modelFlag, reasoningFlag, identityFlag, shellescape.Quote(i.CodexSessionID))
 	}
 
+	i.launchesFresh.Store(!i.IsForkAwaitingStart && codexFreshStartObservable(command))
 	return envPrefix + command + yoloFlag + modelFlag + reasoningFlag + identityFlag
 }
 
@@ -1918,7 +1934,7 @@ func (i *Instance) buildClaudeResumeCommand() string {
 			slog.String("refused_session_id", logging.SanitizeValue(refused)),
 			slog.String("path", logging.SanitizeValue(i.ProjectPath)),
 			slog.String("reason", "identity_guard_fresh_session"))
-		i.launchesFresh.Store(freshStartObservable(claudeCmd))
+		i.launchesFresh.Store(freshStartCommandObservable(claudeCmd))
 		return fmt.Sprintf("%s%s%s --session-id %s%s",
 			envPrefix, bashExportPrefix, claudeCmd, fresh, extraFlags)
 	}
@@ -2033,7 +2049,7 @@ func (i *Instance) buildClaudeResumeCommand() string {
 			envPrefix, bashExportPrefix, shellescape.Quote(moved.Dir), claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
 	}
 	// Session was never interacted with - use --session-id to create fresh session.
-	i.launchesFresh.Store(freshStartObservable(claudeCmd))
+	i.launchesFresh.Store(freshStartCommandObservable(claudeCmd))
 	notice := ""
 	if moved.Notice != "" {
 		// #3326: a copy of this conversation exists that cannot be resumed

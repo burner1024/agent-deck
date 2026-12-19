@@ -142,7 +142,9 @@ func TestTargetedWritesLandInOwningProfile(t *testing.T) {
 		{name: "claude binding", write: func(t *testing.T, inst *Instance) {
 			inst.bindClaudeSessionFromHook("11111111-1111-4111-8111-111111111111", "test", "SessionStart", "test")
 		}, read: col(`SELECT json_extract(tool_data, '$.claude_session_id') FROM instances WHERE id = ?`)},
-		{name: "codex binding", write: func(t *testing.T, inst *Instance) {
+		{name: "codex binding", seed: func(inst *Instance) { inst.Tool = "codex" }, write: func(t *testing.T, inst *Instance) {
+			t.Setenv("CODEX_HOME", t.TempDir())
+			ownedCodexRollout(t, inst, "22222222-2222-4222-8222-222222222222")
 			if err := inst.bindCodexSessionFromHook("22222222-2222-4222-8222-222222222222", "SessionStart"); err != nil {
 				t.Fatalf("bindCodexSessionFromHook: %v", err)
 			}
@@ -446,6 +448,8 @@ func TestOwningWriteNeverResurrectsADeletedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("CODEX_HOME", t.TempDir())
+	ownedCodexRollout(t, inst, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 	if err := inst.bindCodexSessionFromHook("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "SessionStart"); err == nil {
 		t.Error("codex binding for a deleted profile reported success")
 	}

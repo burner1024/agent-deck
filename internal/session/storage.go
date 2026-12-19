@@ -164,11 +164,15 @@ type InstanceData struct {
 	LastActivityAt time.Time `json:"last_activity_at,omitempty"`
 	// HookLag mirrors Instance.hookLag (status-light audit defect B): the
 	// persisted completed-turn samples, extras zone (see hook_lag.go).
-	HookLag      hookLagRecord `json:"hook_lag,omitempty"`
-	ArchivedAt   time.Time     `json:"archived_at,omitempty"`
-	SupersededBy string        `json:"superseded_by,omitempty"`
-	Supersedes   string        `json:"supersedes,omitempty"`
-	TmuxSession  string        `json:"tmux_session"`
+	HookLag hookLagRecord `json:"hook_lag,omitempty"`
+	// AcknowledgedHookTS and AcknowledgedOpenCode mirror Instance.ackedHookTS
+	// and ackedOpenCodeUpdated, extras zone (see attach_ack.go).
+	AcknowledgedHookTS   int64     `json:"acknowledged_hook_ts,omitempty"`
+	AcknowledgedOpenCode int64     `json:"acknowledged_opencode_updated,omitempty"`
+	ArchivedAt           time.Time `json:"archived_at,omitempty"`
+	SupersededBy         string    `json:"superseded_by,omitempty"`
+	Supersedes           string    `json:"supersedes,omitempty"`
+	TmuxSession          string    `json:"tmux_session"`
 	// TmuxSocketName is the tmux -L selector captured at Instance creation
 	// (issue #687, v1.7.50). Empty for pre-v1.7.50 rows — those keep hitting
 	// the default server after upgrade.
@@ -212,6 +216,7 @@ type InstanceData struct {
 	// OpenCode session (persisted for resume after app restart)
 	OpenCodeSessionID  string    `json:"opencode_session_id,omitempty"`
 	OpenCodeDetectedAt time.Time `json:"opencode_detected_at,omitempty"`
+	OpenCodePort       int       `json:"opencode_port,omitempty"`
 	// OpenCodeSessionDir rides the tool_data extras zone, keyed to the id.
 	OpenCodeSessionDir string `json:"opencode_session_dir,omitempty"`
 
@@ -1405,6 +1410,13 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 		inst.AutoLinkedChannels,        // RFC §4.7 (G4/C2 fix)
 		inst.Color,                     // issue #391
 	)
+	if inst.Tool == "opencode" {
+		var err error
+		toolData, err = writeOpenCodePortToToolData(toolData, inst.GetOpenCodePort())
+		if err != nil {
+			return nil, fmt.Errorf("persist OpenCode port for %s: %w", inst.ID, err)
+		}
+	}
 	inst.mu.RLock()
 	account := inst.Account
 	if inst.Tool == "antigravity" {
@@ -1976,6 +1988,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			antigravityForkParentID:      antigravityForkParentForLoad(instData.AntigravitySessionID, instData.AntigravityForkParentID),
 			OpenCodeSessionID:            instData.OpenCodeSessionID,
 			OpenCodeDetectedAt:           instData.OpenCodeDetectedAt,
+			OpenCodePort:                 instData.OpenCodePort,
 			OpenCodeSessionDir:           instData.OpenCodeSessionDir,
 			openCodeSessionDirID:         instData.OpenCodeSessionID,
 			CodexSessionID:               instData.CodexSessionID,
@@ -2027,6 +2040,8 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			lastActivityPersisted: instData.LastActivityAt,
 			hookLag:               instData.HookLag,
 			hookLagPersisted:      instData.HookLag,
+			ackedHookTS:           instData.AcknowledgedHookTS,
+			ackedOpenCodeUpdated:  instData.AcknowledgedOpenCode,
 			hookLagDB:             s.db,
 			Sandbox:               instData.Sandbox,
 			SandboxContainer:      instData.SandboxContainer,

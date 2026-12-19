@@ -13,6 +13,11 @@ import (
 // session to its owner (attach, embedded focus, notification switch, a web
 // visit) writes the mark through here, so they cannot drift apart.
 func acknowledgeVisit(inst *session.Instance) {
+	if inst.Tool == "opencode" && inst.GetStatusThreadSafe() == session.StatusWaiting {
+		// Record the specific OpenCode turn so another reader can verify it.
+		_ = inst.AcknowledgeSeen(statedb.GetGlobal())
+		return
+	}
 	acknowledgeVisitAt(inst, time.Now())
 }
 
@@ -60,7 +65,11 @@ func storeShownWaitingAndAck(db *statedb.StateDB, inst *session.Instance, at tim
 // waiting (yellow) session turns seen. A running session stays running and an
 // idle or stopped one has nothing to acknowledge. It reports whether it acked.
 func acknowledgeWaitingVisit(inst *session.Instance) bool {
-	return acknowledgeWaitingVisitAt(inst, time.Now())
+	if inst.GetStatusThreadSafe() != session.StatusWaiting {
+		return false
+	}
+	acknowledgeVisit(inst)
+	return true
 }
 
 // acknowledgeWaitingVisitAt is acknowledgeWaitingVisit for a visit observed

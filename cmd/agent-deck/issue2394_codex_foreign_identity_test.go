@@ -72,8 +72,8 @@ func TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity(t *testing.T)
 	if inst.CodexSessionID != own {
 		t.Fatalf("hydrated identity = %q, want the live process's thread %q", inst.CodexSessionID, own)
 	}
-	if persisted := persistedCodexIdentity(t, storage, inst.ID); persisted != own {
-		t.Fatalf("persisted identity = %q, want %q", persisted, own)
+	if persisted := persistedCodexIdentity(t, storage, inst.ID); persisted != "" {
+		t.Fatalf("writer lock persisted as %q", persisted)
 	}
 	guard, err := acquireCodexAcceptanceGuard(inst, time.Second)
 	if err != nil {

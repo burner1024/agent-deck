@@ -104,11 +104,23 @@ func (i *Instance) liveCodexThreadID(pass *StatusUpdatePass) string {
 	return owned
 }
 
-// LiveCodexUserThreadID is LiveCodexThreadID without subagent and Guardian
-// review threads, which never take operator input (#2529): the one thread the
-// live process owns that may become this instance's identity, or "".
+// LiveCodexUserThreadID returns the live thread once its rollout verifies ownership.
 func (i *Instance) LiveCodexUserThreadID() string {
-	return i.filterCodexProcessProbeCandidate(i.LiveCodexThreadID())
+	return i.verifiedCodexThread(i.LiveCodexThreadID())
+}
+
+// PendingCodexThreadID is a send-lock key only. Never publish it to
+// storage or tmux before the first turn supplies ownership evidence.
+func (i *Instance) PendingCodexThreadID() string {
+	id := i.LiveCodexThreadID()
+	if id == "" {
+		return ""
+	}
+	paths, err := exactCodexRolloutMatches(id, i.getCodexHomeDir())
+	if err != nil || len(paths) != 0 {
+		return ""
+	}
+	return id
 }
 
 // liveCodexBootstrapEvidence reports what the pane's live Codex process says
@@ -129,5 +141,5 @@ func (i *Instance) liveCodexBootstrapEvidence(pass *StatusUpdatePass) (threadID 
 	if err != nil {
 		return "", true // Codex is live but the probe is incomplete: bind nothing
 	}
-	return i.filterCodexProcessProbeCandidate(i.liveCodexThreadID(pass)), true
+	return i.verifiedCodexThread(i.liveCodexThreadID(pass)), true
 }

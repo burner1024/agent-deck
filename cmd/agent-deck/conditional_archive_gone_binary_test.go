@@ -46,7 +46,7 @@ func TestConditionalArchiveBinaryArchivesGoneWorker(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
 		t.Fatal(err)
 	}
-	complete := `{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}` + "\n" +
+	complete := threadHeader(thread, id, sb.Home) + `{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}` + "\n" +
 		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","last_agent_message":"===AGENTDECK_DONE=== status=ok summary=fixture"}}` + "\n"
 	if err := os.WriteFile(transcript, []byte(complete), 0600); err != nil {
 		t.Fatal(err)

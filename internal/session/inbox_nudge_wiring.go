@@ -232,7 +232,7 @@ func wakeLineFor(target *Instance, message string) string {
 	if !wakeNeedsDrainHint(target) {
 		return message
 	}
-	line := strings.TrimSuffix(strings.TrimSpace(message), nudgeContextSuffix)
+	line := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(message), nudgeContextSuffix), digestContextSuffix)
 	if !isWakeableCodexTool(target.Tool) {
 		// A deferred Claude session: the records are waiting, not in context.
 		return line + " · records are waiting: run `" + InboxDrainCommand(target.ID) + "` for the details"

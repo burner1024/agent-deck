@@ -459,6 +459,7 @@ def test_a_message_is_relayed_and_the_reply_posted_back():
     assert session == "conductor-fleet"
     assert message == _from_owner("hello conductor")
     assert kwargs["wait_for_reply"] is True
+    assert kwargs["source"] == "channel:mattermost"
     assert server.posts == [{"channel_id": DM_ID, "message": "pong", "root_id": "",
                              "props": {MM_BRIDGE_POST_PROP: True}}]
     assert server.unauthorized == 0
@@ -525,6 +526,8 @@ def test_a_busy_conductor_gets_the_message_queued_and_the_user_told():
 
     server, agentdeck = asyncio.run(scenario())
     assert agentdeck.sent[0][2]["force_queue"] is True
+    # A chat message is a person's: named as a channel, so session send leaves it untagged.
+    assert agentdeck.sent[0][2]["source"] == "channel:mattermost"
     assert "message queued" in server.posts[0]["message"]
     assert server.posts[0]["root_id"] == "thread1"
 

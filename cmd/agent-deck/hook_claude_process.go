@@ -96,9 +96,12 @@ const maxClaudeConfigDirs = 16
 
 // claudeSessionRecord is the part of <config dir>/sessions/<pid>.json read here.
 type claudeSessionRecord struct {
-	Kind       string
-	Entrypoint string
-	SessionID  string
+	Kind        string
+	Entrypoint  string
+	SessionID   string
+	JobID       string
+	ParkedJobID string
+	Tmux        string
 	// PID and ProcStart tie the record to the process that wrote it.
 	PID       int
 	ProcStart string
@@ -614,11 +617,14 @@ func readClaudeSessionRecord(dir string, pid int) (claudeSessionRecord, bool) {
 		recPID = -1 // present but not a number: never this process's
 	}
 	return claudeSessionRecord{
-		Kind:       strings.TrimSpace(rawString(raw["kind"])),
-		Entrypoint: strings.TrimSpace(rawString(raw["entrypoint"])),
-		SessionID:  strings.TrimSpace(rawString(raw["sessionId"])),
-		PID:        recPID,
-		ProcStart:  strings.TrimSpace(rawString(raw["procStart"])),
+		Kind:        strings.TrimSpace(rawString(raw["kind"])),
+		Entrypoint:  strings.TrimSpace(rawString(raw["entrypoint"])),
+		SessionID:   strings.TrimSpace(rawString(raw["sessionId"])),
+		JobID:       strings.TrimSpace(rawString(raw["jobId"])),
+		ParkedJobID: strings.TrimSpace(rawString(raw["parkedJobId"])),
+		Tmux:        strings.TrimSpace(rawString(raw["tmux"])),
+		PID:         recPID,
+		ProcStart:   strings.TrimSpace(rawString(raw["procStart"])),
 	}, true
 }
 

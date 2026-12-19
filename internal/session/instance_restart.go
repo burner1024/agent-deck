@@ -516,6 +516,11 @@ func (i *Instance) RestartWithEnv(env map[string]string) error {
 // restartRecorded restarts and records session.end(restart) from surface sf
 // on success.
 func (i *Instance) restartRecorded(env map[string]string, sf telemetry.Surface) error {
+	if IsCodexCompatible(i.Tool) && i.CodexSessionID != "" && i.CodexRolloutIsResolvableLocally() {
+		if err := i.validateCodexBinding(i.CodexSessionID); err != nil {
+			return fmt.Errorf("refusing to restart %q: %w", i.Title, err)
+		}
+	}
 	// An old recovered copy must not respawn, recreate or restamp another
 	// profile's live tmux session (#3270).
 	if err := i.checkRecoveredTmuxOwnership(); err != nil {
@@ -905,6 +910,9 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		// Try to get session ID from tmux environment if not already set
 		if i.CodexSessionID == "" {
 			if envID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && envID != "" {
+				if err := i.validateCodexBinding(envID); err != nil {
+					return fmt.Errorf("refusing to restart %q: %w", i.Title, err)
+				}
 				i.CodexSessionID = envID
 				i.CodexDetectedAt = time.Now()
 				sessionLog.Info("restart_codex_recovered_id", slog.String("session_id", envID))

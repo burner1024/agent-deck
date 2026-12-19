@@ -20,7 +20,9 @@ func TestCodexHookStatusOwnership(t *testing.T) {
 				if source == "subagent" {
 					parent = root
 				}
-				if source != "unbacked" {
+				if source == "user" {
+					ownedCodexRollout(t, inst, candidate)
+				} else if source != "unbacked" {
 					seedCodexRolloutWithMeta(t, codexHome, candidate, source, parent, false)
 				}
 				inst.CodexSessionID = root

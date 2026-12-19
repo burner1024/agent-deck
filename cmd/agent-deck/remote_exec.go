@@ -15,6 +15,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/termtext"
+	"github.com/asheshgoplani/agent-deck/internal/triggers"
 )
 
 // remoteCommandArgs accepts only commands with a meaningful server-side scope.
@@ -438,6 +439,7 @@ func runRemoteExec(name string, args []string) (int, error) {
 	if !ok {
 		return 1, fmt.Errorf("remote %q not found", name)
 	}
+	args = remoteSendSourceArgs(args, triggers.Resolve("", sendSenderID(), triggers.OSEnv()))
 	args, input, closeInput, err := remoteMessageInput(args)
 	if err != nil {
 		return 1, err

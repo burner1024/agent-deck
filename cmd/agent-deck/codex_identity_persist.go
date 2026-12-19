@@ -14,7 +14,7 @@ import (
 const codexLaunchIdentityWait = 3 * time.Second
 
 // persistLiveCodexIdentity writes the thread the pane's live Codex process
-// holds open (its rollout or thread writer lock) as the instance's Codex
+// holds open once its rollout proves ownership, as the instance's Codex
 // identity, with the targeted binding write that touches no other column.
 // It waits up to wait for that evidence and returns the id and detection time,
 // or "" when there is none. It does not mutate inst, so launch can call it
@@ -28,10 +28,10 @@ func persistLiveCodexIdentity(storage *session.Storage, inst *session.Instance, 
 		return "", time.Time{}
 	}
 	deadline := time.Now().Add(wait)
-	id := inst.LiveCodexThreadID()
+	id := inst.LiveCodexUserThreadID()
 	for id == "" && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
-		id = inst.LiveCodexThreadID()
+		id = inst.LiveCodexUserThreadID()
 	}
 	if id == "" {
 		return "", time.Time{}

@@ -454,6 +454,9 @@ func ExecuteCrossHarnessSwitch(ctx context.Context, cfg *UserConfig, source *Ins
 		// The observed rollout ID, not a launch field, is the fresh Codex
 		// identity. Persist it before replacement so recovery cannot mistake a
 		// ready target for an unbound fresh shell.
+		if err := target.validateCodexBinding(evidence.SessionID); err != nil {
+			return pendingCrossHarness(journalPath, journal, result, err.Error())
+		}
 		target.CodexSessionID = evidence.SessionID
 		if err := deps.Store.SaveTarget(target); err != nil {
 			return pendingCrossHarness(journalPath, journal, result, "persist observed Codex native identity: "+err.Error())

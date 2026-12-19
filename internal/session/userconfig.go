@@ -2692,9 +2692,10 @@ func (c *UserConfig) GetSendTransport() string {
 
 // SendSettings is the [send] section.
 type SendSettings struct {
-	// TagSends prefixes Claude-to-Claude, Claude-to-Codex, Pi-to-Pi and Pi-to-Claude sends
-	// with one "[agent-deck from:<sender-id>]" line. Claude senders get automatic
-	// replies (Codex needs a verified sender pane, accepted local turn and notify). Pi requires an explicit reply. Default true (nil).
+	// TagSends adds an "[agent-deck from:<sender-id>]" line to sends into
+	// Claude, Pi-to-Pi sends, and verified Claude-to-Codex sends. Claude
+	// senders get automatic replies from Claude and from Codex when the
+	// accepted local turn is confirmed by notify. Default true (nil).
 	TagSends *bool `toml:"tag_sends,omitempty"`
 }
 

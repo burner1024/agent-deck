@@ -525,6 +525,7 @@ func handleSessionSet(profile string, args []string) {
 		fmt.Println("  model              Per-session model override (e.g. opus/sonnet/haiku or a gemini model); persists across restart (#1436). Empty clears it.")
 		fmt.Println("  color              Optional TUI row tint: '#RRGGBB' or ANSI '0'..'255' or '' (issue #391)")
 		fmt.Println("  claude-session-id  Claude conversation ID")
+		fmt.Println("  codex-session-id   Codex conversation ID (must belong to this session)")
 		fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 		fmt.Println("  gemini-session-id  Gemini conversation ID")
 		fmt.Println("  antigravity-session-id  Antigravity CLI conversation ID (empty clears and starts fresh)")
@@ -769,11 +770,29 @@ func handleSessionSet(profile string, args []string) {
 		}
 	}
 
-	// Save
-	groupTree := session.NewGroupTreeWithGroups(instances, groupsData)
-	if err := storage.SaveWithGroups(instances, groupTree); err != nil {
-		out.Error(fmt.Sprintf("failed to save: %v", err), ErrCodeInvalidOperation)
-		exitCLI(1)
+	// A targeted write also honors an intentional clear. A full save
+	// preserves missing conversation ids from the previous snapshot.
+	if field == session.FieldCodexSessionID {
+		value = inst.CodexSessionID
+		if err := storage.GetDB().WriteCodexSessionBinding(inst.ID, value, inst.CodexDetectedAt); err != nil {
+			out.Error(fmt.Sprintf("failed to save: %v", err), ErrCodeInvalidOperation)
+			exitCLI(1)
+			return
+		}
+		if pane := inst.GetTmuxSession(); pane != nil && pane.Exists() {
+			if err := pane.SetEnvironment("CODEX_SESSION_ID", value); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: saved binding but could not update pane: %v\n", err)
+			}
+		}
+		_ = session.WriteSessionIDLifecycleEvent(session.SessionIDLifecycleEvent{
+			InstanceID: inst.ID, Tool: inst.Tool, Action: "rebind", Source: "session_set", OldID: oldValue, NewID: value,
+		})
+	} else {
+		groupTree := session.NewGroupTreeWithGroups(instances, groupsData)
+		if err := storage.SaveWithGroups(instances, groupTree); err != nil {
+			out.Error(fmt.Sprintf("failed to save: %v", err), ErrCodeInvalidOperation)
+			exitCLI(1)
+		}
 	}
 
 	// Output success

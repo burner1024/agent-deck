@@ -12,6 +12,41 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
+// Without a spinner title, the fleet snapshot depends on the primed pane.
+func TestChildrenRowsRuledComposer(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not available")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const rule = "────────────────────────────────────────────────\n"
+	frames := map[string]string{
+		"busy":   "\u2022 Working (47s \u2022 esc to interrupt)\n\n" + rule + "› Ask Codex to do anything\n" + rule + "  model\n  ? for shortcuts\n",
+		"picker": "› 1. Yes\n  2. No\nPress enter to confirm or esc to cancel\n",
+	}
+	var kids []*session.Instance
+	for name, frame := range frames {
+		path := filepath.Join(home, name)
+		if err := os.WriteFile(path, []byte(frame), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kid := session.NewInstanceWithTool(name, home, "codex")
+		ts := kid.GetTmuxSession()
+		if err := ts.Start(fmt.Sprintf("sh -c 'cat %q; exec sleep 3600'", path)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ts.Kill() })
+		kid.Command, ts.Command = "codex", "codex"
+		kids = append(kids, kid)
+	}
+	time.Sleep(2 * time.Second) // past the tmux startup grace window
+	session.RefreshInstancesForCLIStatus(kids)
+	got := formatChildrenContext(buildChildRows(kids, cachedChildStatus))
+	if !strings.Contains(got, "1 running, 1 waiting") || !strings.Contains(got, "waiting on input: picker") {
+		t.Fatalf("unexpected fleet snapshot: %s", got)
+	}
+}
+
 // childRowsFleetSize is the fleet the timing in the test log describes: a
 // conductor with a dozen-odd workers.
 const childRowsFleetSize = 13

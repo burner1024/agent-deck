@@ -251,6 +251,7 @@ func printSessionHelp() {
 	fmt.Println("  tool               Tool type (claude, gemini, shell, etc.)")
 	fmt.Println("  wrapper            Wrapper command (use {command} to include tool command; an unquoted {command} after a prefix gets a compound command (&&, ;, |, export ...) as one bash -c argv, so for remote use --ssh or quote {command})")
 	fmt.Println("  claude-session-id  Claude conversation ID (for fork/resume)")
+	fmt.Println("  codex-session-id   Codex conversation ID (must belong to this session)")
 	fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 	fmt.Println("  gemini-session-id  Gemini conversation ID (for resume)")
 	fmt.Println("  antigravity-session-id  Antigravity CLI conversation ID (empty starts fresh)")

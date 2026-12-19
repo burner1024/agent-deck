@@ -248,7 +248,7 @@ func TestIssue3206_InstructionsFileDeliveredAtStartRestartResume(t *testing.T) {
 				resumeID = "019a3206-0000-7000-8000-000000003206"
 				inst.CodexSessionID = resumeID
 				inst.CodexDetectedAt = time.Now()
-				writeRollout(t, CodexHomeDirForInstance(inst), resumeID, inst.ProjectPath, "", "", time.Now())
+				ownedCodexRollout(t, inst, resumeID)
 			}
 			resumed := issue3206Reload(t, storage, inst)
 			require.NoError(t, resumed.Restart())

@@ -315,18 +315,20 @@ func TestStatusJSON_NoSessionDiscovery(t *testing.T) {
 	}
 }
 
+const statusHookThread = "019f0000-0000-7000-8000-000000000045"
+
 // A hook-reported session ID still binds once, the same as in the TUI.
 func TestStatusJSON_HookRebindWritesOnce(t *testing.T) {
 	for tool, envVar := range map[string]string{"claude": "CLAUDE_SESSION_ID", "codex": "CODEX_SESSION_ID", "gemini": "GEMINI_SESSION_ID"} {
 		for _, args := range [][]string{{"--json"}, {"--json", "-v"}} {
 			t.Run(tool+" "+strings.Join(args, " "), func(t *testing.T) {
-				hook := fmt.Sprintf(`{"status":"running","session_id":"hook-new-id","event":"UserPromptSubmit","ts":%d}`, time.Now().Unix())
+				hook := fmt.Sprintf(`{"status":"running","session_id":"`+statusHookThread+`","event":"UserPromptSubmit","ts":%d}`, time.Now().Unix())
 				calls := runStatusFixture(t, []string{tool}, map[string]string{"list-perf-000": hook}, args...)
 				if n := countCalls(calls, "set-environment"); n != 1 {
 					t.Errorf("set-environment calls=%d, want 1: %q", n, calls)
 				}
-				if n := countCalls(calls, "set-environment", envVar, "hook-new-id"); n != 1 {
-					t.Errorf("set-environment %s hook-new-id calls=%d, want 1", envVar, n)
+				if n := countCalls(calls, "set-environment", envVar, statusHookThread); n != 1 {
+					t.Errorf("set-environment %s hook thread calls=%d, want 1", envVar, n)
 				}
 			})
 		}
@@ -400,6 +402,11 @@ func runStatusFixture(t *testing.T, tools []string, hooks map[string]string, arg
 		t.Fatal(err)
 	}
 	for id, body := range hooks {
+		if len(tools) == 1 && tools[0] == "codex" {
+			home := filepath.Join(sb.Home, ".codex")
+			env = append(env, "CODEX_HOME="+home)
+			writeOwnedThread(t, home, statusHookThread, "21", id, sb.Home)
+		}
 		if err := os.WriteFile(filepath.Join(hooksDir, id+".json"), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}

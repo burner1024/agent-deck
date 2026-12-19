@@ -307,7 +307,7 @@ func NewObserver(tool, message string, baseline PaneCapture) *Observer {
 	if baseline.OK {
 		o.baselineOK = true
 		o.baselineCount, o.baselineMarkers = o.counts(baseline.Raw)
-		o.baselineHeld = HasUnsentComposerPrompt(tmux.StripANSI(baseline.Raw), message)
+		o.baselineHeld = ComposerHoldsUnsentMessage(baseline.Raw, message, tmux.StripANSI)
 		o.baselineCodexCells = codexTranscriptCopies(tmux.StripANSI(baseline.Raw), o.token)
 	}
 	return o
@@ -389,11 +389,11 @@ func (o *Observer) composerHolds(raw string) bool {
 	if (visible || o.ClaudeLike) && ComposerPasteMarkerCount(raw, tmux.StripANSI) > o.baselineMarkers {
 		return true
 	}
-	content := tmux.StripANSI(raw)
-	return !o.baselineHeld && (HasUnsentComposerPrompt(content, o.message) || composerHoldsWrappedBody(content, o.message))
+	return !o.baselineHeld && ComposerHoldsUnsentMessage(raw, o.message, tmux.StripANSI)
 }
 
-// composerHoldsWrappedBody catches the body a tall composer wraps past the
+// composerHoldsWrappedBody is the fallback for layouts without a bounded
+// input box. It catches the body a tall composer wraps past the
 // window CurrentComposerPrompt scans: everything from the LAST prompt-marker
 // line to the bottom of the pane, whitespace-collapsed, still contains the
 // whole message. An empty marker line at the bottom (a cleared composer
@@ -430,6 +430,12 @@ func (o *Observer) NoteBodyArrived() { o.ev.BodyArrived = true }
 // TurnStarted reports whether any positive submission signal was recorded.
 func (o *Observer) TurnStarted() bool { return o.ev.TurnStarted }
 
+// StartupPending reports Codex's explicit acknowledgement that input is
+// waiting for initialization. It is neither a started turn nor a rejected Enter.
+func (o *Observer) StartupPending() bool {
+	return o.CodexLike && o.hasLast && codexStartupPending(tmux.StripANSI(o.last))
+}
+
 // Verdict classifies what was observed. The final-frame failure checks
 // (composer still holding the body, an open interactive menu) only apply to
 // panes with a composer (hasComposer).
@@ -437,13 +443,14 @@ func (o *Observer) Verdict(checks int, window string) Verdict {
 	ev := o.ev
 	ev.Tool, ev.Checks, ev.Window = o.Tool, checks, window
 	if o.hasLast && !ev.TurnStarted && o.hasComposer() {
-		ev.ComposerHoldsBody = o.composerHolds(o.last)
+		pending := o.StartupPending()
+		ev.ComposerHoldsBody = !pending && o.composerHolds(o.last)
 		if o.ClaudeLike {
 			ev.MenuOpen = MenuSwallowedMessage(tmux.StripANSI(o.last))
 		}
 		// Held-then-cleared: the harness took the body out of its composer.
 		// Only on a target that was not already mid-turn (see BusyBeforeSend).
-		if o.held && !ev.ComposerHoldsBody && !ev.MenuOpen && !o.BusyBeforeSend {
+		if o.held && !pending && !ev.ComposerHoldsBody && !ev.MenuOpen && !o.BusyBeforeSend {
 			ev.TurnStarted = true
 		}
 	}

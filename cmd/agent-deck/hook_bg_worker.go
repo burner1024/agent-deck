@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -12,9 +13,7 @@ import (
 // bg-spare workers keep the environment of the pane that first started them,
 // AGENTDECK_INSTANCE_ID included. A conversation later backgrounded from a
 // DIFFERENT pane runs in that worker, so its hooks name the wrong instance.
-// Such hooks cannot be attributed reliably and are dropped: the status file,
-// the session-id binding and every other side effect belong to the pane's
-// own Claude process only.
+// Credit these hooks to the pane that parked the job when it can be found.
 
 // maxBgWorkerAncestorHops bounds the walk from the hook process up to the
 // Claude process that fired it (the hook may run under an intermediate shell).
@@ -24,7 +23,7 @@ const maxBgWorkerAncestorHops = 3
 // background/supervisor worker.
 //
 // The nearest ancestor with a ~/.claude/sessions/<pid>.json record that names
-// a kind is authoritative: kind "bg" drops the hook, any other kind (the
+// a kind is authoritative: kind "bg" requires a parking owner, any other kind (the
 // pane's own foreground Claude) credits it, even when CLAUDE_JOB_DIR is set.
 // CLAUDE_JOB_DIR alone can leak into a pane through its tmux server's
 // environment, and treating it as proof would drop every hook on that server.
@@ -48,13 +47,104 @@ func nearestClaudeAncestorKind(pid int) (string, bool) {
 	return p.Rec.Kind, true
 }
 
+func (p claudeHookProcess) parkingInstance() (string, string) {
+	jobID := p.Rec.JobID
+	if !p.Found || p.Rec.Kind == "" {
+		if jobDir := strings.TrimSpace(os.Getenv("CLAUDE_JOB_DIR")); jobDir != "" {
+			jobID = filepath.Base(jobDir)
+		}
+	}
+	return jobParkingInstance(claudeRecordsDirs(), jobID)
+}
+
+func hookClaudeInstance(instanceID string) (string, string) {
+	proc := inspectClaudeHookProcess()
+	if proc.backgroundWorker() {
+		return proc.parkingInstance()
+	}
+	if proc.foreignReason(false) != "" {
+		return "", ""
+	}
+	return instanceID, ""
+}
+
+// jobParkingInstance resolves the instance whose tmux session parks jobID.
+// The tmux field reads "<session>:@<window>.%<pane>". No state database is
+// opened unless a non-bg record parks the job. All existing profiles are
+// searched read-only because the worker's inherited profile can be stale.
+func jobParkingInstance(dirs []string, jobID string) (string, string) {
+	if jobID == "" || jobID == "." || jobID == ".." || jobID == string(filepath.Separator) {
+		return "", ""
+	}
+	var parkedIn []string
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			stem, ok := strings.CutSuffix(entry.Name(), ".json")
+			if !ok {
+				continue
+			}
+			pid, err := strconv.Atoi(stem)
+			if err != nil || pid <= 0 {
+				continue
+			}
+			rec, state := readLiveClaudeRecord([]string{dir}, pid)
+			if state == recordNone || rec.Kind == "" || rec.Kind == "bg" || rec.ParkedJobID != jobID {
+				continue
+			}
+			if name, _, ok := strings.Cut(rec.Tmux, ":"); ok && name != "" {
+				parkedIn = append(parkedIn, name)
+			}
+		}
+	}
+	if len(parkedIn) == 0 {
+		return "", ""
+	}
+	effectiveProfile, err := session.ResolveProfileForStorage("")
+	if err != nil {
+		return "", ""
+	}
+	profiles := []string{effectiveProfile}
+	if others, err := session.ListProfiles(); err == nil {
+		for _, profile := range others {
+			if profile != effectiveProfile {
+				profiles = append(profiles, profile)
+			}
+		}
+	}
+	for _, profile := range profiles {
+		id := parkingInstanceInProfile(profile, parkedIn)
+		if id != "" && validInstanceID.MatchString(id) && !strings.Contains(id, "..") {
+			return id, profile
+		}
+	}
+	return "", ""
+}
+
+func parkingInstanceInProfile(profile string, tmuxNames []string) string {
+	storage, err := session.NewLiveReadOnlyStorageWithProfile(profile)
+	if err != nil {
+		return ""
+	}
+	defer storage.Close() // Read-only lookup; there are no writes to flush.
+	for _, name := range tmuxNames {
+		if id, err := storage.GetDB().LoadInstanceIDByTmuxSession(name); err == nil && id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // scrubClaudeJobDirForCommand removes CLAUDE_JOB_DIR from this process's
 // environment before any tmux command can run (#2683), so a tmux server that
 // agent-deck starts from inside a Claude background job never carries it into
 // its panes. The hook handler keeps it: it is one of its bg-worker signals,
 // and every tmux exec it makes goes through the filtered tmux spawn env.
 func scrubClaudeJobDirForCommand(args []string) {
-	if len(args) > 0 && args[0] == "hook-handler" {
+	if len(args) > 0 && (args[0] == "hook-handler" || (len(args) > 1 && args[0] == "trace" && args[1] == "hook")) {
 		return
 	}
 	_ = os.Unsetenv("CLAUDE_JOB_DIR")
@@ -97,18 +187,22 @@ func writeDropMarkerOnce(path, tag string) (seen bool) {
 // logBgWorkerHookDropOnce records one session-id lifecycle reject per
 // (instance, worker session), so a busy worker does not flood the log.
 func logBgWorkerHookDropOnce(instanceID, sessionID, event string) {
+	logHookDropOnce(instanceID, sessionID, event, "claude", session.BgWorkerDroppedSuffix, "hook_from_background_worker")
+}
+
+func logHookDropOnce(instanceID, sessionID, event, tool, marker, reason string) {
 	tag := markerSessionTag(sessionID)
-	markerPath := filepath.Join(getHooksDir(), filepath.Base(instanceID)+session.BgWorkerDroppedSuffix)
+	markerPath := filepath.Join(getHooksDir(), filepath.Base(instanceID)+marker)
 	if writeDropMarkerOnce(markerPath, tag) {
 		return
 	}
 	_ = session.WriteSessionIDLifecycleEvent(session.SessionIDLifecycleEvent{
 		InstanceID: instanceID,
-		Tool:       "claude",
+		Tool:       tool,
 		Action:     "reject",
 		Source:     "hook_payload",
 		Candidate:  tag,
-		Reason:     "hook_from_background_worker",
+		Reason:     reason,
 		HookEvent:  event,
 	})
 }

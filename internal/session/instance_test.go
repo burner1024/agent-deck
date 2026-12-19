@@ -3197,7 +3197,7 @@ func TestInstance_UpdateCodexSession_ScanCooldown(t *testing.T) {
 	sessionID1 := "11111111-1111-4111-8111-111111111111"
 	sessionID2 := "22222222-2222-4222-8222-222222222222"
 
-	file1 := writeCodexSessionFile(t, codexHome, sessionID1, projectPath)
+	file1 := ownedCodexRollout(t, inst, sessionID1)
 	file1Time := time.Now().Add(-2 * time.Minute)
 	if err := os.Chtimes(file1, file1Time, file1Time); err != nil {
 		t.Fatalf("set file1 mtime: %v", err)
@@ -3208,7 +3208,7 @@ func TestInstance_UpdateCodexSession_ScanCooldown(t *testing.T) {
 		t.Fatalf("first scan picked %q, want %q", inst.CodexSessionID, sessionID1)
 	}
 
-	file2 := writeCodexSessionFile(t, codexHome, sessionID2, projectPath)
+	file2 := ownedCodexRollout(t, inst, sessionID2)
 	file2Time := time.Now().Add(-1 * time.Minute)
 	if err := os.Chtimes(file2, file2Time, file2Time); err != nil {
 		t.Fatalf("set file2 mtime: %v", err)
@@ -3239,22 +3239,6 @@ func TestInstance_UpdateCodexSession_ScanCooldown(t *testing.T) {
 	}
 }
 
-func writeCodexSessionFile(t *testing.T, codexHome, sessionID, cwd string) string {
-	t.Helper()
-
-	sessionsDir := filepath.Join(codexHome, "sessions", "2026", "02", "18")
-	if err := os.MkdirAll(sessionsDir, 0755); err != nil {
-		t.Fatalf("create sessions dir: %v", err)
-	}
-
-	filePath := filepath.Join(sessionsDir, sessionID+".jsonl")
-	content := fmt.Sprintf("{\"cwd\":%q}\n", cwd)
-	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-		t.Fatalf("write session file: %v", err)
-	}
-	return filePath
-}
-
 // TestInstance_CodexSessionExclusion_SameProjectPath verifies that two
 // instances sharing the same project_path don't claim the same Codex session
 // file via the excludeIDs mechanism. Regression test for PR #423.
@@ -3280,19 +3264,21 @@ func TestInstance_CodexSessionExclusion_SameProjectPath(t *testing.T) {
 	sessionA := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	sessionB := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
-	fileA := writeCodexSessionFile(t, codexHome, sessionA, projectPath)
+	inst1 := NewInstanceWithTool("codex-excl-1", projectPath, "codex")
+	inst2 := NewInstanceWithTool("codex-excl-2", projectPath, "codex")
+	fileA := ownedCodexRollout(t, inst2, sessionA)
 	fileATime := time.Now().Add(-2 * time.Minute)
 	if err := os.Chtimes(fileA, fileATime, fileATime); err != nil {
 		t.Fatalf("set fileA mtime: %v", err)
 	}
-	fileB := writeCodexSessionFile(t, codexHome, sessionB, projectPath)
+	fileB := ownedCodexRollout(t, inst1, sessionB)
 	fileBTime := time.Now().Add(-1 * time.Minute)
 	if err := os.Chtimes(fileB, fileBTime, fileBTime); err != nil {
 		t.Fatalf("set fileB mtime: %v", err)
 	}
 
 	// Instance 1 picks up sessionB (most recent) with no exclusions.
-	inst1 := NewInstanceWithTool("codex-excl-1", projectPath, "codex")
+
 	inst1.lastCodexProbeAt = time.Now().Add(time.Hour) // This test isolates disk exclusion.
 	inst1.UpdateCodexSession(nil)
 	if inst1.CodexSessionID != sessionB {
@@ -3300,7 +3286,7 @@ func TestInstance_CodexSessionExclusion_SameProjectPath(t *testing.T) {
 	}
 
 	// Instance 2 excludes inst1's session and gets sessionA instead.
-	inst2 := NewInstanceWithTool("codex-excl-2", projectPath, "codex")
+
 	inst2.lastCodexProbeAt = time.Now().Add(time.Hour)
 	exclude := map[string]bool{sessionB: true}
 	inst2.UpdateCodexSession(exclude)
@@ -3924,12 +3910,12 @@ func TestInstance_UpdateHookStatus_UsesAnchorWhenHookSessionIDMissing_Codex(t *t
 	// The Codex notify writer stores each payload id as the anchor, so an
 	// ephemeral title thread can land there too: a turn end binds the anchor
 	// only once its thread owns a rollout.
-	WriteHookSessionAnchor(inst.ID, "anchor-codex-1")
+	WriteHookSessionAnchor(inst.ID, "11111111-2222-3333-4444-555555555555")
 	inst.UpdateHookStatus(&HookStatus{Status: "waiting", Event: "turn/completed", UpdatedAt: time.Now()})
 	if inst.CodexSessionID != "" {
 		t.Fatalf("rollout-less anchor bound on a turn end: %q", inst.CodexSessionID)
 	}
-	seedCodex155Rollout(t, codexHome, "anchor-codex-1", "turn-1")
+	seedCodex155Rollout(t, inst, codexHome, "11111111-2222-3333-4444-555555555555", "turn-1")
 
 	hookStatus := &HookStatus{
 		Status:    "waiting",
@@ -3939,7 +3925,7 @@ func TestInstance_UpdateHookStatus_UsesAnchorWhenHookSessionIDMissing_Codex(t *t
 	}
 	inst.UpdateHookStatus(hookStatus)
 
-	if inst.CodexSessionID != "anchor-codex-1" {
+	if inst.CodexSessionID != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("CodexSessionID = %q, want anchor-codex-1", inst.CodexSessionID)
 	}
 }
@@ -4622,7 +4608,7 @@ func TestPrepareCommand_AppliesWrapperBeforeBashWrap(t *testing.T) {
 		t.Fatalf("prepareCommand returned error: %v", err)
 	}
 
-	want := `bash -c 'tool --extra1 --extra2'`
+	want := `bash -c 'export AGENTDECK_TOOL=claude; tool --extra1 --extra2'`
 	if got != want {
 		t.Fatalf("prepareCommand output shape wrong.\n  got:  %q\n  want: %q", got, want)
 	}
@@ -4647,14 +4633,13 @@ func TestPrepareCommand_WrapperWithSingleQuoteInCmd_QuotesSafely(t *testing.T) {
 		t.Fatalf("prepareCommand returned error: %v", err)
 	}
 
-	want := `bash -c 'echo it'"'"'s-fine --trailing'`
+	want := `bash -c 'export AGENTDECK_TOOL=claude; echo it'"'"'s-fine --trailing'`
 	if got != want {
 		t.Fatalf("quoting escape wrong.\n  got:  %q\n  want: %q", got, want)
 	}
 }
 
-// TestPrepareCommand_NoWrapper_Unchanged guards against the reorder breaking
-// the no-wrapper path: prepareCommand must still return cmd unchanged.
+// A plain shell command keeps the syntax of its interactive shell.
 func TestPrepareCommand_NoWrapper_Unchanged(t *testing.T) {
 	inst := NewInstance("issue-601-nowrap", "/tmp")
 	inst.Tool = "shell"
@@ -4664,8 +4649,8 @@ func TestPrepareCommand_NoWrapper_Unchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareCommand returned error: %v", err)
 	}
-	if got != "echo hi" {
-		t.Fatalf("no-wrapper path should pass cmd through unchanged.\n  got:  %q\n  want: %q", got, "echo hi")
+	if want := "echo hi"; got != want {
+		t.Fatalf("raw command = %q, want %q", got, want)
 	}
 }
 
@@ -4684,7 +4669,7 @@ func TestPrepareCommand_Issue601_ReporterRepro(t *testing.T) {
 		t.Fatalf("prepareCommand returned error: %v", err)
 	}
 
-	if !strings.Contains(got, `'my-claude-wrapper --session-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee --dangerously-skip-permissions'`) {
+	if !strings.Contains(got, `; my-claude-wrapper --session-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee --dangerously-skip-permissions'`) {
 		t.Fatalf("issue #601 repro: flags not inside bash -c single-quoted payload.\n  got: %q", got)
 	}
 	if strings.Contains(got, `'my-claude-wrapper' --session-id`) {

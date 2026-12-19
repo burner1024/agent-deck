@@ -398,7 +398,12 @@ func TestPR5_IdentityPromptPiSenderNeedsExplicitReply(t *testing.T) {
 	if !strings.Contains(claude, "agent-deck session show <id> --json") {
 		t.Fatalf("identity must say how the receiver learns the sender is Pi:\n%s", claude)
 	}
-	if n := strings.Count(claude, "A Pi sender gets no automatic reply"); n != 1 {
+	// A Codex sender is tagged into a Claude receiver too and is routed no
+	// reply, so the rule must cover every non-Claude sender, not only Pi.
+	if !strings.Contains(claude, "for any other, answer explicitly") {
+		t.Fatalf("identity must give every non-Claude sender an explicit return path:\n%s", claude)
+	}
+	if n := strings.Count(claude, "Only a Claude sender gets an automatic reply"); n != 1 {
 		t.Fatalf("claude receiver must carry the Pi-sender rule once, got %d:\n%s", n, claude)
 	}
 
@@ -406,12 +411,12 @@ func TestPR5_IdentityPromptPiSenderNeedsExplicitReply(t *testing.T) {
 	if strings.Contains(pi, "reply by answering normally, the sender is notified") {
 		t.Fatal("Pi attribution must not promise automatic reply routing")
 	}
-	if strings.Contains(pi, "A Pi sender gets no automatic reply") {
+	if strings.Contains(pi, "Only a Claude sender gets an automatic reply") {
 		t.Fatalf("the Pi branch already answers explicitly, the rule would repeat it:\n%s", pi)
 	}
 
 	muted := (&Instance{ID: "receiver-1", Title: "receiver", Tool: "claude", NoTransitionNotify: true}).BuildIdentityPrompt()
-	if strings.Contains(muted, "A Pi sender gets no automatic reply") {
+	if strings.Contains(muted, "Only a Claude sender gets an automatic reply") {
 		t.Fatalf("the no-transition branch already answers explicitly, the rule would repeat it:\n%s", muted)
 	}
 	if !strings.Contains(muted, "this session's turns are not reported, so reply with `agent-deck session send") {

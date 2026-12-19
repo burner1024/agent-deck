@@ -92,6 +92,12 @@ func TestIssue2394_BootstrapBindsTheThreadTheLiveProcessOwns(t *testing.T) {
 	stubCodexPaneOpenPaths(t, []string{filepath.Join(codexHome, "thread-writer-locks", own+".lock")}, nil)
 
 	inst.UpdateCodexSession(map[string]bool{})
+	if inst.CodexSessionID != "" {
+		t.Fatal("writer lock alone bound a thread")
+	}
+	ownedCodexRollout(t, inst, own)
+	inst.lastCodexScanAt = time.Time{}
+	inst.UpdateCodexSession(map[string]bool{})
 	if inst.CodexSessionID != own {
 		t.Fatalf("CodexSessionID = %q, want the live process's own thread %q (foreign %q)", inst.CodexSessionID, own, foreign)
 	}
@@ -100,9 +106,9 @@ func TestIssue2394_BootstrapBindsTheThreadTheLiveProcessOwns(t *testing.T) {
 // Without a live Codex process (restart of a dead pane) there is no live
 // evidence, and the disk scan stays the bootstrap source it always was.
 func TestIssue2394_BootstrapScanStillRunsWithoutLiveProcess(t *testing.T) {
-	inst, codexHome := newUnboundCodexForBootstrap(t)
+	inst, _ := newUnboundCodexForBootstrap(t)
 	prior := uniqueSID(t)
-	seedProjectRollout(t, codexHome, prior, inst.ProjectPath)
+	ownedCodexRollout(t, inst, prior)
 
 	stubCodexPaneProcessPIDs(t, nil, nil)
 	stubCodexPaneOpenPaths(t, nil, nil)

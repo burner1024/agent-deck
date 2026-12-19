@@ -65,6 +65,10 @@ func (d *TransitionDaemon) emitTurnWith(profile string, inst *Instance, byID map
 // child's pane (a seam for tests; it never captures the pane).
 var turnCachedSubstate = func(inst *Instance) Substate { return inst.CachedSubstate() }
 
+// turnPaneActivity is when the child's pane last had output, zero when
+// unknown (a seam for tests).
+var turnPaneActivity = func(inst *Instance) time.Time { return paneLastOutput(inst.GetTmuxSession()) }
+
 func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict) (TransitionNotificationEvent, bool) {
 	event := TransitionNotificationEvent{
 		ChildSessionID: inst.ID,
@@ -79,17 +83,59 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now()
 	}
+	// The stored pane status can lag a newly started SSE turn. Wait for the
+	// all-idle observation before publishing that turn's completion.
+	if inst.Tool == "opencode" && !inst.notLocal() && !inst.hasEffectiveWrapper() && normalizeStatusString(to) != string(StatusError) {
+		if d.holdOpenCodeTerminal(profile, inst.ID, time.Now()) {
+			return event, false
+		}
+	}
 
 	facts, classified := instanceTurnFacts(inst)
 	readableTranscript := classified
+	delete(d.heldTurn, inst.ID)
 	if classified && facts.Pending {
 		return event, false
+	}
+	// The hook snapshot is read at most once per call, and only when a check
+	// needs it (a pi pass counts its status reads).
+	var hs *HookStatus
+	hsRead := false
+	snapshot := func() *HookStatus {
+		if !hsRead {
+			hs, hsRead = d.statusSnapshot(inst.ID), true
+		}
+		return hs
+	}
+	// A terminal status read mid-turn (the pane misread while a long tool call
+	// outlived the hook fast path) with interim text is no turn end: the
+	// record waits for the final text or a turn-end hook. Only the poll pass
+	// retries a false; it keeps its key uncommitted.
+	if classified && facts.FinalTextPending && holdInterimTurn(inst, facts, snapshot(), Substate(event.Substate),
+		func() time.Time { return turnPaneActivity(inst) }, to, time.Now()) {
+		commsLog.Debug("turn_interim_held", slog.String("child", inst.ID), slog.String("uuid", facts.UUID))
+		if d.heldTurn == nil {
+			d.heldTurn = map[string]bool{}
+		}
+		d.heldTurn[inst.ID] = true // its death reports the turn (confirmIdleExits)
+		return event, false
+	}
+	// A turn that stopped with no text after its last tool call: its newest
+	// text is the last it wrote, not a mid-turn excerpt.
+	interim := facts.FinalTextPending && !interimTurnEnded(snapshot(), facts)
+	if classified && facts.TailUUID != "" &&
+		(facts.Interrupted || (facts.FinalTextPending && facts.UUID == "" && facts.TextHash == "")) {
+		// An interrupted turn, or one that ended (or was released) with no
+		// text: its newest record names it (TurnFacts.Signal), so it is
+		// journaled once, supersedes the turn's mid-turn record, and its
+		// sender gets a record.
+		facts.UUID = facts.TailUUID
 	}
 	var piv piTurnVerdict
 	if pi != nil {
 		piv = *pi
 	} else if strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") {
-		piv = piVerdict(inst, d.statusSnapshot(inst.ID), to, time.Now())
+		piv = piVerdict(inst, snapshot(), to, time.Now())
 	}
 	if piv.Awaiting {
 		return event, false // the run's settle has not landed; the next poll retries
@@ -113,7 +159,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	} else if strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") {
 		event.LastOutputHash = piv.Signal // from the one snapshot; "" is the fallback
 	} else {
-		event.LastOutputHash = transitionEventOutputHash(inst)
+		event.LastOutputHash = d.openCodePollSignal(profile, inst, transitionEventOutputHash(inst))
 	}
 	statsParent := statsParentForIn(inst, byID)
 	selfConductor := isSelfSuppressedConductor(inst)
@@ -139,7 +185,8 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	}
 	// Issue #2954: nor is a fresh start's arrival at its empty prompt
 	// (fresh_start.go). A resuming restart leaves no fresh-start token.
-	switch ftok, verdict := judgeFreshStart(inst, to, event.Timestamp, event.Substate); verdict {
+	ftok, freshVerdict := d.judgeFreshStart(profile, inst, to, event.Timestamp, event.Substate)
+	switch freshVerdict {
 	case freshStartNotYet:
 		// Only the poll pass (recordTerminalTurns) retries a false: it keeps
 		// its key uncommitted. The snapshot edge and hook candidates discard it.
@@ -176,6 +223,9 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		// Issue #2900: a Codex turn whose hook evidence is stale carries a
 		// signal minted from its observed run, and a late hook completion of
 		// a run already recorded that way is absorbed.
+		if d.codexWaitingForTurnEnd(profile, inst, event, ftok.Codex != nil) {
+			return event, false
+		}
 		var absorb bool
 		absorb, commitCodex = d.codexTurnGate(profile, inst, &event, time.Now())
 		if absorb {
@@ -262,6 +312,15 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		facts.Question = false
 	}
 	prev := LastTurnJournalEntry(inst.ID)
+	// Newer text of the same turn after a record built mid-turn (its end, or
+	// a later mid-turn stop): this record supersedes that one. Only the same
+	// prompt makes it the same turn; with either prompt unknown the records
+	// stay apart.
+	supersedes := ""
+	if prev != nil && prev.Interim && prev.UUID != "" && prev.UUID != facts.UUID &&
+		prev.PromptUUID != "" && prev.PromptUUID == facts.PromptUUID {
+		supersedes = prev.UUID
+	}
 	classPrev := prev
 	if last, ok := d.lastSelfTurn[inst.ID]; ok && prev == nil {
 		// A conductor reparented after its last (skipped, unjournaled) turn:
@@ -315,6 +374,11 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		Text:     text,
 		Question: facts.Question,
 		FromID:   facts.FromID,
+		// Raw, not the display flag: a Stop can outrun the final text's flush,
+		// so text recorded as the turn's last may still have newer text of the
+		// same prompt after it, which then supersedes this record.
+		Interim:    facts.FinalTextPending,
+		PromptUUID: facts.PromptUUID,
 	}
 	if facts.HasDone {
 		entry.DoneStatus = facts.Done.Status
@@ -323,7 +387,12 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	event.Tier = tier
 	event.Trigger = facts.Trigger
 	event.TurnUUID = facts.UUID
-	event.TurnTextInterim = facts.FinalTextPending
+	event.TurnTextInterim = interim
+	event.TurnInterrupted = facts.Interrupted
+	event.SupersedesTurn = supersedes
+	if text != facts.Text {
+		event.TextCut, event.TextFullBytes = true, len(facts.Text)
+	}
 	event.TextHash = facts.TextHash
 	event.Text = text
 	event.Question = facts.Question

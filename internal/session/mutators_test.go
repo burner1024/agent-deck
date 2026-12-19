@@ -459,7 +459,8 @@ func TestSetField_OpenCodeSessionID_RejectsShellMeta(t *testing.T) {
 }
 
 func TestSetField_CodexSessionID_StampsDetectedAt(t *testing.T) {
-	inst := NewInstanceWithTool("cx", "/tmp/p", "codex")
+	inst, _ := newCodexGateInstance(t)
+	ownedCodexRollout(t, inst, "11111111-2222-3333-4444-555555555555")
 	if _, _, err := SetField(inst, FieldCodexSessionID, "11111111-2222-3333-4444-555555555555", nil); err != nil {
 		t.Fatalf("SetField: %v", err)
 	}

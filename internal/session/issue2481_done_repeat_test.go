@@ -231,6 +231,7 @@ func TestIssue2481_LedgerCompatAcrossVersions(t *testing.T) {
 // tail window classifies as trigger "unknown". Unknown is not background
 // (the ClassifyTurnTier rule), so the same summary is a new completion.
 func TestIssue2481_LongSendJobSameSummaryIsDelivered(t *testing.T) {
+	withoutDeepTurnScan(t)
 	f := newTurnTestFixture(t)
 	statuses := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting"}
 	f.appendTurn(t, fxTaskNotification("u0"), fxAssistantText("a0", "All lanes merged."+doneLine))

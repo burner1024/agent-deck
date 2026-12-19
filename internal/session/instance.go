@@ -794,11 +794,13 @@ type Instance struct {
 	// carrying one must not revert ClaudeSessionID to the stalled copy.
 	claudeSupersededIDs         map[string]struct{}
 	hookLastUpdate              time.Time   // When hook status was last received
+	hookReceivedAt              time.Time   // Precise receive order from the hook record
 	acknowledgedAt              time.Time   // When the user last marked this session seen (from SQLite on load)
 	linkedClaudeSessionID       string      // Last Claude id confirmClaudeSessionLink wrote a session_links row for
 	skipRecoveryTurn            bool        // SkipConductorRecoveryTurn: the next spawn sends no recovery turn
 	restartReason               string      // SetRestartReason: why the next restart happens, for its resume note
-	launchesFresh               atomic.Bool // the Claude command last built starts a new conversation (#2954, fresh_start.go)
+	launchesFresh               atomic.Bool // the command last built starts a new conversation (#2954, fresh_start.go)
+	kickoffPending              atomic.Bool // the next spawn's start carries a kickoff prompt (MarkKickoffPending, fresh_start.go)
 	launchUnrecorded            atomic.Bool // the last launch found no row for its launched tool: the first save writes it
 	configDirLeftToCommand      bool        // the export prefix last built left CLAUDE_CONFIG_DIR to the command (#1822 F3; noteFreshStart)
 	codexStartedGeneration      string
@@ -929,21 +931,34 @@ type Instance struct {
 	// same pass captures afterwards can revert it (review round 3 P2-3).
 	hookLagFlipped bool
 
+	// The turn the stored row records as acknowledged, and the record this
+	// object last applied (attach_ack.go): a hook event (unix seconds) for
+	// hook tools, the project's latest session update (unix milliseconds) for
+	// OpenCode.
+	ackedHookTS          int64
+	ackedHookApplied     int64
+	ackedOpenCodeUpdated int64
+	ackedOpenCodeApplied int64
+
 	// Background work (issue #2473, background_work.go). bgWork is the last
 	// merged pane+transcript verdict; bgWorkActive marks a running status that
 	// exists BECAUSE of it (the foreground turn ended); bgWorkPaneSeenAt is
 	// the last time the pane itself showed the work (the transcript-only hold
 	// counts from it). bgTranscript* cache the transcript path per Claude
-	// session id.
-	bgWork           tmux.BackgroundWork
-	bgWorkActive     bool
-	bgWorkPaneSeenAt time.Time
-	bgTranscriptSID  string
-	bgTranscriptPath string
-	bgTranscriptAt   time.Time
+	// session id. continuedInTried* bound the status path's continued-in
+	// follow to one attempt per transcript per retry interval.
+	bgWork               tmux.BackgroundWork
+	bgWorkActive         bool
+	bgWorkPaneSeenAt     time.Time
+	bgTranscriptSID      string
+	bgTranscriptPath     string
+	bgTranscriptAt       time.Time
+	continuedInTriedPath string
+	continuedInTriedAt   time.Time
 	// hookLagDB is the profile database this instance was loaded from, so a
-	// CLI process (which registers no global StateDB) can persist the record
-	// to the row it read. Nil for instances not loaded from storage.
+	// CLI process (which registers no global StateDB) can persist the record,
+	// and a continued-in rebind, to the row it read. Nil for instances not
+	// loaded from storage.
 	hookLagDB *statedb.StateDB
 
 	// Auth-hold state (see auth_hold.go). authFailureSeenAt is when a live
@@ -2461,6 +2476,9 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	}
 	i.retireFastDeathWatchers() // #2805
 	i.setInteractiveShellLaunchEnv()
+	if message != "" {
+		i.MarkKickoffPending()
+	}
 	if antigravityTmuxFork {
 		i.captureAntigravityForkKnownConversations()
 	}
@@ -2784,6 +2802,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 			i.hookStatus = hs.Status
 			i.hookEvent = hs.Event
 			i.hookLastUpdate = hs.UpdatedAt
+			i.hookReceivedAt = hs.ReceivedAt
 			i.hookSessionID = hs.SessionID
 			// #1846: a disk-read hook sample is activity evidence too.
 			// Flushed by this function's persistLastActivity defer.
@@ -2814,6 +2833,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 			i.shouldRejectCodexUnbackedTurnEnd(i.hookSessionID, i.hookEvent)) {
 		i.hookStatus, i.hookEvent, i.hookSessionID = "", "", ""
 		i.hookLastUpdate = time.Time{}
+		i.hookReceivedAt = time.Time{}
 	}
 
 	// Issue #2853: the pane exists here, so a "dead" hook (SessionEnd) from
@@ -2823,7 +2843,9 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	if HookDeadFromEarlierSpawn(i.ID, i.hookStatus, i.hookLastUpdate) {
 		i.hookStatus, i.hookEvent, i.hookSessionID = "", "", ""
 		i.hookLastUpdate = time.Time{}
+		i.hookReceivedAt = time.Time{}
 	}
+	i.applyAcknowledgedHookLocked()
 	// Issue #3264: a restart kills the old process inside its own spawn, so
 	// that process's SessionEnd is dated after the spawn began and the rule
 	// above keeps it. While the process the restart started is still alive,
@@ -2924,7 +2946,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 				// it was marked unread since (another TUI, the CLI or web
 				// clears the mark without this instance's visit time).
 				if i.tmuxSession != nil && i.tmuxSession.IsAcknowledged() &&
-					HookPredatesVisit(i.hookLastUpdate, time.Time{}, i.acknowledgedAt) {
+					HookPredatesVisit(i.hookLastUpdate, i.hookReceivedAt, i.acknowledgedAt) {
 					i.Status = StatusIdle
 				} else {
 					if i.tmuxSession != nil {
@@ -3108,6 +3130,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	}
 
 	// Release lock for potentially slow tmux calls (GetStatus calls CapturePane)
+	sampledAt := time.Now()
 	i.mu.Unlock()
 	status, err := i.tmuxSession.GetStatus()
 	i.mu.Lock()
@@ -3203,6 +3226,10 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		i.applyTerminatedPaneStatusOf(pass, i.tmuxSession)
 	default:
 		i.Status = StatusError
+	}
+	if ts := i.tmuxSession; ts != nil && claudeTurnStillRunning(pass.IsClaudeCompatible(i.Tool), i.hookStatus, i.Status, ts.CachedSubstate(),
+		ts.CachedSubstateAt(), sampledAt, func() time.Time { return paneLastOutput(ts) }) {
+		i.Status = StatusRunning
 	}
 	if i.Status == StatusRunning && pass.IsCodexCompatible(i.Tool) {
 		i.invalidateCodexCompletionOnRunning()
