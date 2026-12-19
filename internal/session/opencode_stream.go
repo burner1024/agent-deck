@@ -228,12 +228,15 @@ func (i *Instance) openCodeOwnServerPort() int {
 func (i *Instance) bindOpenCodeSessionFromStream(port int, wait time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
+	lookedUpFrom := i.boundOpenCodeSessionID()
 	sessionLog.Debug("opencode_stream_read_started",
 		slog.String("instance_id", i.ID),
 		slog.Int("port", port),
 	)
 	readOpenCodeStream(ctx, port, func(root string) bool {
-		i.setOpenCodeSession(root)
+		if !i.adoptOpenCodeSessionLookup(lookedUpFrom, root) {
+			return true
+		}
 		sessionLog.Debug("opencode_session_detected",
 			slog.String("instance_id", i.ID),
 			slog.String("session_id", root),

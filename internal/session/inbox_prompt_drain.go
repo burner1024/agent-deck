@@ -238,8 +238,11 @@ func recordGapNote(ev TransitionNotificationEvent) string {
 // from where the record is read: a remote child's scoped id resolves only
 // on its remote.
 func childOutputCommand(ev TransitionNotificationEvent) string {
-	if remote, child, ok := SplitRemoteScopedChildID(ev.ChildSessionID); ok && ev.SourceRemote != "" && remote == ev.SourceRemote {
-		return "agent-deck remote " + remote + " session output " + child
+	if ev.SourceRemote != "" {
+		prefix := ev.SourceRemote + remoteScopeSeparator
+		if child, ok := strings.CutPrefix(ev.ChildSessionID, prefix); ok && strings.TrimSpace(child) != "" {
+			return "agent-deck remote " + ev.SourceRemote + " session output " + child
+		}
 	}
 	return "agent-deck session output " + ev.ChildSessionID
 }
