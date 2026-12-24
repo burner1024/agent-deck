@@ -215,7 +215,7 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 // read it, or "" for a record that carries the whole final text: interim text
 // (the turn had not ended) or a text cut to the size cap.
 func recordGapNote(ev TransitionNotificationEvent) string {
-	read := "read it with `" + childOutputCommand(ev) + "`"
+	read := "read it with `" + childTurnOutputCommand(ev) + "`"
 	switch {
 	case ev.TurnTextInterim && normalizeStatusString(ev.ToStatus) == string(StatusError):
 		return "the session stopped mid-turn: this is its last text, not a final reply"
@@ -245,6 +245,22 @@ func childOutputCommand(ev TransitionNotificationEvent) string {
 		}
 	}
 	return "agent-deck session output " + ev.ChildSessionID
+}
+
+// childTurnOutputCommand is childOutputCommand for the record's own turn: a
+// plain `session output` prints the child's latest turn, which is another one
+// once the child has moved on. Only a transcript record uuid is passed; a
+// comms turn key (Codex) has no transcript record to read, and a uuid with
+// any character beyond [0-9A-Za-z-] (a remote host chose it) is not put on a
+// command line the parent may run.
+func childTurnOutputCommand(ev TransitionNotificationEvent) string {
+	uuid := ev.TurnUUID
+	if uuid == "" || strings.ContainsFunc(uuid, func(r rune) bool {
+		return r != '-' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+	}) {
+		return childOutputCommand(ev)
+	}
+	return childOutputCommand(ev) + " --turn " + uuid
 }
 
 // recordsHaveGap reports whether any record leaves part of its child's reply out.

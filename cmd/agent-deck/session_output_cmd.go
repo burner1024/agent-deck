@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +31,9 @@ func handleSessionOutput(profile string, args []string) {
 	// earlier --json read, an unchanged transcript answers {"unchanged":true}
 	// from one stat: no transcript parse, no content, no read-log entry.
 	ifVersion := fs.String("if-version", "", "With --json: answer {\"unchanged\":true} without content when the response source still has this content_version")
+	// An inbox record cut to its size cap names its turn by uuid; once the
+	// child takes another turn the last response is that newer one.
+	turnUUID := fs.String("turn", "", "Print the turn whose assistant record has this transcript uuid (an inbox record's turn_uuid) instead of the last response (Claude sessions)")
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session output [id|title] [options]")
@@ -68,6 +72,10 @@ func handleSessionOutput(profile string, args []string) {
 	}
 	if *ifVersion != "" && (!*jsonOutput || quietMode || *paneFlag || *copyFlag) {
 		out.Error("--if-version requires --json and cannot be combined with -q, --pane or --copy", ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+	if *turnUUID != "" && (*paneFlag || *ifVersion != "") {
+		out.Error("--turn cannot be combined with --pane or --if-version", ErrCodeInvalidOperation)
 		exitCLI(1)
 	}
 
@@ -146,29 +154,45 @@ func handleSessionOutput(profile string, args []string) {
 	// process names the thread, instead of falling back to pane text (#2396).
 	adoptLiveCodexIdentity(storage, inst)
 
-	// Get the last response (best-effort fallback for smoother CLI reads).
-	// Collision-checked (#1400): multiple live instances sharing one
-	// claude_session_id resolve to the SAME transcript, so the parsed "last
-	// response" (-q / --json / default / --copy) would be byte-identical for
-	// all of them. Refuse the read instead — the same guard `session output
-	// --stream` got in #1352. A colliding transcript has no content version,
-	// so the #2481 stat-only shortcut below never bypasses that guard.
-	version := inst.ResponseContentVersion(instances)
-	if version != "" && version == *ifVersion {
-		out.Print("unchanged", map[string]interface{}{
-			"success":         true,
-			"session_id":      inst.ID,
-			"session_title":   inst.Title,
-			"tool":            inst.Tool,
-			"unchanged":       true,
-			"content_version": version,
-		})
-		return
-	}
-	response, versioned, err := inst.GetLastResponseAtVersion(instances, version)
-	if err != nil {
-		out.Error(fmt.Sprintf("failed to get response: %v", err), ErrCodeInvalidOperation)
-		exitCLI(1)
+	// --turn reads one named turn: no content version, no unchanged answer.
+	var response *session.ResponseOutput
+	var version string
+	versioned := false
+	if *turnUUID != "" {
+		response, err = inst.GetTurnResponse(instances, *turnUUID)
+		if errors.Is(err, session.ErrTurnNotFound) {
+			out.Error(fmt.Sprintf("failed to get turn: %v", err), ErrCodeNotFound)
+			exitCLI(2)
+		}
+		if err != nil {
+			out.Error(fmt.Sprintf("failed to get turn: %v", err), ErrCodeInvalidOperation)
+			exitCLI(1)
+		}
+	} else {
+		// Get the last response (best-effort fallback for smoother CLI reads).
+		// Collision-checked (#1400): multiple live instances sharing one
+		// claude_session_id resolve to the SAME transcript, so the parsed "last
+		// response" (-q / --json / default / --copy) would be byte-identical for
+		// all of them. Refuse the read instead — the same guard `session output
+		// --stream` got in #1352. A colliding transcript has no content version,
+		// so the #2481 stat-only shortcut below never bypasses that guard.
+		version = inst.ResponseContentVersion(instances)
+		if version != "" && version == *ifVersion {
+			out.Print("unchanged", map[string]interface{}{
+				"success":         true,
+				"session_id":      inst.ID,
+				"session_title":   inst.Title,
+				"tool":            inst.Tool,
+				"unchanged":       true,
+				"content_version": version,
+			})
+			return
+		}
+		response, versioned, err = inst.GetLastResponseAtVersion(instances, version)
+		if err != nil {
+			out.Error(fmt.Sprintf("failed to get response: %v", err), ErrCodeInvalidOperation)
+			exitCLI(1)
+		}
 	}
 	bounded := boundSessionOutputOrExit(out, profile, inst.ID, "response", response.Content, *maxTokens, boundAgentOutput)
 	if resultReadShown(*jsonOutput, quietMode, *copyFlag, bounded == response.Content) {

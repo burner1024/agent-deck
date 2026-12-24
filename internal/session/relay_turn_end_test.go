@@ -253,7 +253,9 @@ func TestRecordGapNotes(t *testing.T) {
 	interim, cut := base, base
 	interim.TurnTextInterim = true
 	cut.Text, cut.TextCut, cut.TextFullBytes = "The layer is pushed…", true, 9000
-	read := "read it with `agent-deck session output child-1`"
+	cut.TurnUUID = "4f1c2b9e-0d3a-4e7b-9c51-2a6f8e3d7b10"
+	// session output alone prints the child's latest turn: a cut record names its own.
+	read := "read it with `agent-deck session output child-1 --turn 4f1c2b9e-0d3a-4e7b-9c51-2a6f8e3d7b10`"
 
 	if got := NudgeHeadline(base); !strings.HasSuffix(got, nudgeContextSuffix) {
 		t.Fatalf("a whole record keeps the context suffix: %q", got)
@@ -290,8 +292,22 @@ func TestRecordGapNotes(t *testing.T) {
 	// A remote child's id resolves on its remote: the note names that command.
 	remote := cut
 	remote.SourceRemote, remote.ChildSessionID = "far", RemoteScopedChildID("far", "child-9")
-	if got := recordGapNote(remote); !strings.HasSuffix(got, "read it with `agent-deck remote far session output child-9`") {
+	if got := recordGapNote(remote); !strings.HasSuffix(got, "read it with `agent-deck remote far session output child-9 --turn 4f1c2b9e-0d3a-4e7b-9c51-2a6f8e3d7b10`") {
 		t.Fatalf("remote note = %q", got)
+	}
+	// A comms turn key (Codex) names no transcript record, and a uuid a remote
+	// could shape into shell text stays off the command line.
+	for _, uuid := range []string{"", "turn:child-1:codex-7", "a`b", "a b", "a;b"} {
+		keyed := cut
+		keyed.TurnUUID = uuid
+		if got := recordGapNote(keyed); got != fmt.Sprintf("text cut to %d of 9000 bytes; read it with `agent-deck session output child-1`", len("The layer is pushed")) {
+			t.Fatalf("turn %q: note = %q", uuid, got)
+		}
+	}
+	unsized := cut
+	unsized.TextFullBytes = 0
+	if got := recordGapNote(unsized); got != "text cut; "+read {
+		t.Fatalf("cut record without a full size: note = %q", got)
 	}
 	died := interim
 	died.ToStatus = "error"

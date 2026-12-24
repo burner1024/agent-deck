@@ -4589,6 +4589,8 @@ Options:
   -q	Minimal output (short)
   -quiet
     	Minimal output
+  -turn string
+    	Print the turn whose assistant record has this transcript uuid (an inbox record's turn_uuid) instead of the last response (Claude sessions)
 
 Output budget: default text output (also with --pane) strips ANSI escapes and is capped at
 --max-tokens (default 25000, about 4 bytes per token). Longer output keeps its beginning and end

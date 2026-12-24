@@ -696,7 +696,7 @@ Lists the slash commands and skills a Claude session can run: Claude Code's buil
 ### session output
 
 ```bash
-agent-deck session output [id|title] [--json] [-q] [--pane] [--copy] [--max-tokens N] [--if-version V]
+agent-deck session output [id|title] [--json] [-q] [--pane] [--copy] [--max-tokens N] [--if-version V] [--turn UUID]
 ```
 
 Get the last response from a session. Default text output strips ANSI and is
@@ -704,6 +704,12 @@ bounded to approximately 25,000 tokens (configurable with `--max-tokens`), with
 an explicit omission marker and a durable full-output path when truncated.
 `--json`, `-q`/`--quiet`, and `--copy` preserve the full source for compatibility;
 `--pane --json` is the raw ANSI-preserving transport used by remote previews.
+
+`--turn UUID` prints one earlier turn of a Claude session instead of the last
+response: the assistant record with that transcript uuid, the `turn_uuid` of an
+inbox record. An inbox record cut to its size cap names this command, since a
+plain read prints the child's latest turn once it has moved on. It exits 2 when
+the uuid is not in the session's current transcript.
 
 Change detection for pollers (additive): `--json` carries `content_version`, an
 opaque version of the transcript file the response was parsed from (omitted for
