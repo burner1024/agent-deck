@@ -83,8 +83,14 @@ func codexInstructionsName(path, owner string) bool {
 		case "session_meta", "turn_context":
 			instructions = append(instructions, p.Developer)
 		case "response_item":
-			if p.Type != "message" || p.Role != "developer" {
+			// The opening is the run of developer-role items. Codex writes an
+			// additional_tools item (role developer, no text) ahead of the
+			// developer messages, so only a non-developer item ends it.
+			if p.Role != "developer" {
 				return found
+			}
+			if p.Type != "message" {
+				continue
 			}
 			for _, item := range p.Content {
 				if item.Type == "input_text" {

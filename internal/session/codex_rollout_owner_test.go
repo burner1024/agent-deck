@@ -77,3 +77,25 @@ func TestCodexRestartRefusesForeignDirectory(t *testing.T) {
 		t.Fatalf("restart error = %v", err)
 	}
 }
+
+// Codex writes an additional_tools item (role developer) before the developer
+// messages; the identity line after it still verifies the binding, and a user
+// message after it still does not.
+func TestCodexBindingAfterAdditionalTools(t *testing.T) {
+	inst, home := newCodexGateInstance(t)
+	tools := `{"type":"response_item","payload":{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions"}]}}`
+	message := func(role string) string {
+		return fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":%q,"content":[{"type":"input_text","text":%q}]}}`,
+			role, "# agent-deck session context\n- session id: "+inst.ID+"\n- title: worker")
+	}
+	owned := uniqueSID(t)
+	writeRollout(t, home, owned, inst.ProjectPath, "", tools+"\n"+message("developer"), time.Now())
+	if got := inst.verifiedCodexThread(owned); got != owned {
+		t.Fatalf("verifiedCodexThread(%q) = %q after additional_tools, want the owned thread", owned, got)
+	}
+	quoted := uniqueSID(t)
+	writeRollout(t, home, quoted, inst.ProjectPath, "", tools+"\n"+message("user"), time.Now())
+	if got := inst.verifiedCodexThread(quoted); got != "" {
+		t.Fatalf("verifiedCodexThread(%q) = %q from a user message, want none", quoted, got)
+	}
+}
