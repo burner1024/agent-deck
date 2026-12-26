@@ -2,6 +2,8 @@ package send
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -310,5 +312,55 @@ func TestWaitForAgentReady_IdleAgentKeepsTheFullFloor(t *testing.T) {
 				t.Errorf("status polls = %d, want 16", polls)
 			}
 		})
+	}
+}
+
+// claudePermissionDialogPane is a live Claude pane with a Bash permission
+// prompt open. Its highlighted "❯ 1. Yes" reads as a composer prompt, and the
+// session is idle while the prompt waits for the operator (issue: a send typed
+// into it answered the prompt, recorded as "User rejected tool use").
+func claudePermissionDialogPane(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "tmux", "testdata", "background_work", "workflow-permission-menu.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// An idle session showing a permission prompt is not ready: the wait holds
+// until the prompt closes and the composer is back, then reports ready.
+func TestWaitForAgentReady_ClaudeHoldsWhileDialogOpen(t *testing.T) {
+	dialog := claudePermissionDialogPane(t)
+	mock := &paneSequenceChecker{status: "waiting", panes: []string{dialog, dialog, dialog, claudeComposerPane}}
+
+	if err := WaitForAgentReady(mock, "claude", 10*time.Second, PromptGates{ClaudeComposer: true}); err != nil {
+		t.Fatalf("the composer came back after the dialog, want ready, got: %v", err)
+	}
+	if got := mock.captures.Load(); got != 4 {
+		t.Fatalf("ready after %d pane captures, want 4 (three dialog frames, then the composer)", got)
+	}
+}
+
+// The startup-window probe does not count a dialog as the prompt either.
+func TestWaitForAgentReady_ClaudeStartupDialogIsNotAPrompt(t *testing.T) {
+	mock := &paneSequenceChecker{status: "starting", panes: []string{claudePermissionDialogPane(t)}}
+
+	err := WaitForAgentReady(mock, "claude", 1500*time.Millisecond, PromptGates{ClaudeComposer: true})
+	if err == nil || errors.Is(err, ErrMenuOpen) {
+		t.Fatalf("a dialog during startup must keep the wait going to its timeout, got: %v", err)
+	}
+}
+
+// A guarded send refuses an open Claude dialog at once, with nothing typed.
+func TestWaitForAgentReady_ClaudeRefusesOpenDialogWhenGuarded(t *testing.T) {
+	mock := &paneSequenceChecker{status: "waiting", panes: []string{claudePermissionDialogPane(t)}}
+
+	err := WaitForAgentReady(mock, "claude", 10*time.Second, PromptGates{ClaudeComposer: true, RefuseOpenMenu: true})
+	if !errors.Is(err, ErrMenuOpen) {
+		t.Fatalf("want ErrMenuOpen, got: %v", err)
+	}
+	if got := mock.captures.Load(); got != 1 {
+		t.Fatalf("refused after %d pane captures, want 1", got)
 	}
 }

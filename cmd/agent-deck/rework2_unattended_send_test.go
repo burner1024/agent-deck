@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
@@ -96,7 +97,7 @@ func TestRework2_NumberedDraftUnderNumberedReplyIsNotADialog(t *testing.T) {
 	// A draft of several numbered lines is drawn inside the composer too:
 	// its second line is not a second option of a dialog.
 	multi := "Next steps:\n  1. build\n" + div + "\n❯ 1. do the first thing\n  2. then the second\n" + div + "\n  auto mode on\n"
-	if numberedDialogOpen(multi) {
+	if send.NumberedDialogOpen(multi) {
 		t.Fatal("a numbered multi-line draft in the composer read as a dialog")
 	}
 }
@@ -122,7 +123,7 @@ func TestRework2_NumberedDialogStillRefused(t *testing.T) {
 		if err := g2.checkAfterTyping(dialog, nil); err == nil {
 			t.Fatalf("%s: dialog passed the guard after typing", name)
 		}
-		if !numberedDialogOpen(dialog) {
+		if !send.NumberedDialogOpen(dialog) {
 			t.Fatalf("%s: the numbered-dialog check missed it", name)
 		}
 	}

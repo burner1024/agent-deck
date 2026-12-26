@@ -121,6 +121,11 @@ type ComposerGuardOptions struct {
 	// ComposerGuardResult.ComposerEmpty (a draft reader may stop at the
 	// first paragraph). nil means ComposerEmpty follows Draft.
 	FullBody ComposerFullBodyReader
+	// DialogOpen, when non-nil, reports a dialog that owns the keyboard in a
+	// stripped capture (ClaudeDialogOpen). The guard holds while it reads
+	// true, as for a draft, and refuses with ComposerGuardResult.DialogOpen
+	// when the hold ends on one.
+	DialogOpen func(content string) bool
 }
 
 // ComposerDraftReader extracts the operator draft from a raw (ANSI-bearing)
@@ -163,6 +168,9 @@ type ComposerGuardResult struct {
 	// matches what we typed is then ours), and it expires the leftover
 	// record. False for an unscopable pane.
 	ComposerEmpty bool
+	// DialogOpen is true when the guard refused because its last capture
+	// showed a dialog (ComposerGuardOptions.DialogOpen). Nothing was typed.
+	DialogOpen bool
 }
 
 // saveReconfirmDelay is the settle time before the save-step re-capture. A
@@ -221,7 +229,7 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 			// An unreadable pane cannot authorize input.
 			return ComposerGuardResult{Held: time.Since(start), Refused: true}
 		}
-		if composerProvenanceFree(raw, strip, read) {
+		if !dialogOpen(raw, strip, opts.DialogOpen) && composerProvenanceFree(raw, strip, read) {
 			return clearComposerResult(start, raw, strip, read, opts.FullBody)
 		}
 		if !time.Now().Before(deadline) {
@@ -240,10 +248,21 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 	// Reclassify one settled frame without modifying the composer.
 	time.Sleep(saveReconfirmDelay)
 	raw, err := t.CapturePaneFresh()
-	if err == nil && composerProvenanceFree(raw, strip, read) {
+	if err != nil {
+		return ComposerGuardResult{Held: time.Since(start), Refused: true}
+	}
+	if dialogOpen(raw, strip, opts.DialogOpen) {
+		return ComposerGuardResult{Held: time.Since(start), Refused: true, DialogOpen: true}
+	}
+	if composerProvenanceFree(raw, strip, read) {
 		return clearComposerResult(start, raw, strip, read, opts.FullBody)
 	}
 	return ComposerGuardResult{Held: time.Since(start), Refused: true}
+}
+
+// dialogOpen applies the optional ComposerGuardOptions.DialogOpen check.
+func dialogOpen(raw string, strip func(string) string, open func(string) bool) bool {
+	return open != nil && open(strip(raw))
 }
 
 // clearComposerResult is GuardComposerDraft's go-ahead for the capture raw.

@@ -127,6 +127,59 @@ func DialogOpen(content string) bool {
 	return false
 }
 
+// ClaudeDialogOpen reports a Claude dialog that owns the keyboard in stripped
+// pane content: a permission prompt, question picker or confirmation. Keys
+// typed there answer it (Enter picks the highlighted option, typed text goes to
+// its feedback field), so no automated send may type until it closes. It is
+// the menu half of the guarded send's check (session send
+// --require-input-prompt) for a Claude pane.
+func ClaudeDialogOpen(content string) bool {
+	return tmux.NewPromptDetector("claude").ClassifySubstate(content) == tmux.SubstateInteractiveMenu ||
+		NumberedDialogOpen(content)
+}
+
+// NumberedDialogOpen reports a numbered selection dialog at the bottom of the
+// pane: a highlighted "❯ N." option AND another numbered option near it. The
+// composer draws typed text as "❯ <text>" directly under a border line, with
+// another border line below the draft, so a highlighted row inside the
+// composer is a draft that starts with "1. ", not a dialog, even under a
+// reply that ends in a numbered list. Any other highlighted row is searched
+// across border lines: Claude's question picker draws one between its options
+// and its last row ("Chat about this").
+func NumberedDialogOpen(content string) bool {
+	if _, ok := DialogSelection(content); !ok {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
+	if len(lines) > 10 {
+		lines = lines[len(lines)-10:]
+	}
+	for i, l := range lines {
+		if !selectedNumberedOption.MatchString(l) || insideComposer(lines, i) {
+			continue
+		}
+		for j, other := range lines {
+			if j != i && numberedOption.MatchString(other) && !strings.Contains(other, "❯") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// insideComposer reports that line i is the composer's prompt line: the row
+// right under the top border of the validated composer frame
+// (ComposerBounds), so border-shaped pane output around a highlighted
+// option cannot pass it off as a draft.
+func insideComposer(lines []string, i int) bool {
+	top, bottom := ComposerBounds(lines)
+	return top >= 0 && i == top+1 && i < bottom
+}
+
+var selectedNumberedOption = regexp.MustCompile(`^\s*❯\s*\d+\.\s+\S`)
+
+var numberedOption = regexp.MustCompile(`^\s+\d+\.\s+\S`)
+
 // ComposerBounds returns the line indexes of the composer's top and bottom
 // borders, or -1, -1 when the pane has no border-framed composer or its
 // bottom-most border pair is not Claude's composer geometry (composerFrame).

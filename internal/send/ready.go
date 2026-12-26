@@ -65,12 +65,12 @@ type PromptGates struct {
 	CodexPrompt         bool // IsCodexCompatible tools: require codex>/› prompt
 	AntigravityComposer bool // IsAntigravityCompatible tools: require the composer, not a menu
 
-	// RefuseOpenMenu (with CodexPrompt) makes an open Codex menu or dialog
-	// end the wait with ErrMenuOpen at the point the session would otherwise
-	// read ready, instead of waiting for the operator to answer it. Set for
-	// a guarded `session send` (--require-input-prompt), which refuses rather
-	// than waits. The launch kickoff leaves it unset: it waits for a startup
-	// dialog to clear, then types once (issue #3463).
+	// RefuseOpenMenu (with CodexPrompt or ClaudeComposer) makes an open menu
+	// or dialog end the wait with ErrMenuOpen at the point the session would
+	// otherwise read ready, instead of waiting for the operator to answer it.
+	// Set for a guarded `session send` (--require-input-prompt), which
+	// refuses rather than waits. Unset, the wait holds until the dialog
+	// closes, then the caller types once (issue #3463).
 	RefuseOpenMenu bool
 }
 
@@ -220,8 +220,20 @@ func WaitForAgentReady(target AgentReadyChecker, tool string, timeout time.Durat
 				continue
 			}
 			if gates.ClaudeComposer {
-				if rawContent, captureErr := target.CapturePaneFresh(); captureErr == nil && !HasCurrentComposerPrompt(tmux.StripANSI(rawContent)) {
-					continue
+				if rawContent, captureErr := target.CapturePaneFresh(); captureErr == nil {
+					content := tmux.StripANSI(rawContent)
+					// A permission prompt or picker reads as idle and its
+					// highlighted "❯ 1. Yes" as a composer prompt; what is
+					// typed there answers it. Wait for it to close.
+					if ClaudeDialogOpen(content) {
+						if gates.RefuseOpenMenu {
+							return errMenuOpenNoKeys
+						}
+						continue
+					}
+					if !HasCurrentComposerPrompt(content) {
+						continue
+					}
 				}
 			}
 			if gates.CodexPrompt {
@@ -288,7 +300,7 @@ func paneShowsReadyPrompt(target AgentReadyChecker, tool string, gates PromptGat
 		return false
 	}
 	if gates.ClaudeComposer {
-		return HasCurrentComposerPrompt(content)
+		return !ClaudeDialogOpen(content) && HasCurrentComposerPrompt(content)
 	}
 	return tmux.NewPromptDetector(tool).HasPrompt(content)
 }

@@ -228,9 +228,10 @@ typed exits with exit status 3 instead of 1 (docs/comms.md).
   and a missing or unreadable input prompt with `delivery:
   "composer_blocked"`. The error text says `no keys typed`; exit 1.
   A Codex menu or startup dialog (approval, model switch, hooks review,
-  folder trust, update, sign-in) refuses this way as soon as the readiness
-  wait would have passed; it does not wait for the operator to answer it, as
-  an unguarded send or a `launch` kickoff does.
+  folder trust, update, sign-in) or a Claude permission prompt or picker
+  refuses this way as soon as the readiness wait would have passed; it does
+  not wait for the operator to answer it, as an unguarded send or a `launch`
+  kickoff does.
 - A busy Claude takes the send: Claude Code queues input typed while a turn
   runs, so a running turn above an empty framed composer (a divider above and
   below the prompt line) is a ready input prompt. A busy composer holding an

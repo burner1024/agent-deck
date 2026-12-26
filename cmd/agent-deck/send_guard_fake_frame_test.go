@@ -4,6 +4,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/asheshgoplani/agent-deck/internal/send"
 )
 
 // A guarded send (--require-input-prompt) and a plain send both refuse,
@@ -38,11 +40,11 @@ func TestSendRefusesFrameDrawnByOutput(t *testing.T) {
 // around it are not the composer's borders.
 func TestNumberedDialogOpen_IndentedRulesAreNotTheComposer(t *testing.T) {
 	pane := "Which one?\n  ──────────\n❯ 1. Yes\n  2. No\n  ──────────\n"
-	if !numberedDialogOpen(pane) {
+	if !send.NumberedDialogOpen(pane) {
 		t.Fatal("dialog framed by indented rules read as a composer draft")
 	}
 	draft := strings.Repeat("─", 40) + "\n❯ 1. first do this\n  2. then that\n" + strings.Repeat("─", 40) + "\n  ? for shortcuts\n"
-	if numberedDialogOpen(draft) {
+	if send.NumberedDialogOpen(draft) {
 		t.Fatal("a numbered draft in the composer read as a dialog")
 	}
 }

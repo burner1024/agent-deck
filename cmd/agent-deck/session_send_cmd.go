@@ -1506,7 +1506,8 @@ type sendExecTuning struct {
 	guardTypedLegOnly bool
 	// guardHold bounds the #1409 hold-and-retry phase: how long an automated
 	// send waits for a non-empty operator draft to clear on its own before
-	// refusing delivery while preserving it.
+	// refusing delivery while preserving it. An open Claude dialog is held
+	// for as long (claudeDialogReaderFor).
 	guardHold      time.Duration
 	guardPoll      time.Duration
 	guardClearWait time.Duration
@@ -1649,8 +1650,16 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 			Strip:        tmux.StripANSI,
 			Draft:        draftReader,
 			FullBody:     fullBody,
+			DialogOpen:   claudeDialogReaderFor(tool),
 		})
 		res.held = guard.Held
+		if guard.DialogOpen {
+			// Keys typed into a permission prompt answer it: the session
+			// records "User rejected tool use" as the operator's refusal.
+			// The send queue retries this refusal.
+			res.delivery, res.untyped, res.composerResidue = deliveryMenuOpen, true, composerResidueNone
+			return res, fmt.Errorf("%w: a dialog stayed open for %s; no keys typed", send.ErrMenuOpen, tun.guardHold)
+		}
 		if guard.Refused {
 			// Nothing was typed. Say what the input box holds; never touch
 			// it (no key is sent on this path).
@@ -1718,6 +1727,17 @@ func composerDraftReaderFor(tool string) (send.ComposerDraftReader, bool) {
 		return send.CodexComposerDraft, true
 	}
 	return nil, false
+}
+
+// claudeDialogReaderFor returns the dialog check the composer-draft guard
+// holds at for tool: send.ClaudeDialogOpen for Claude tools, whose readiness
+// wait --no-wait, a busy composer and the queue worker skip. A guarded send
+// (--require-input-prompt) has refused a dialog before the guard runs.
+func claudeDialogReaderFor(tool string) func(string) bool {
+	if session.IsClaudeCompatible(tool) {
+		return send.ClaudeDialogOpen
+	}
+	return nil
 }
 
 // composerFullBodyReaderFor returns the reader for tool's WHOLE input box,
@@ -2174,7 +2194,7 @@ func streamSessionSend(inst *session.Instance, sessionRef, profile string, turnI
 }
 
 // sendReadyGates are the readiness gates `session send` waits on. A guarded
-// send (--require-input-prompt) refuses an open Codex menu at once
+// send (--require-input-prompt) refuses an open Codex or Claude menu at once
 // (send.ErrMenuOpen) instead of waiting for the operator to answer it, as it
 // did before the wait learned to hold back at Codex dialogs (#3463, review
 // F1 on #3469). The launch kickoff keeps waiting.
