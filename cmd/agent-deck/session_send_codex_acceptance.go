@@ -110,12 +110,18 @@ func (g *codexAcceptanceGuard) ResolveAccepted() error {
 //     composer owns its thread before any rollout exists);
 //   - a stale binding (#2549): Codex restarted or re-authed inside the pane and
 //     moved to a new thread, while the row kept the old id, so every send was
-//     refused for want of a current rollout generation.
+//     refused for want of a current rollout generation;
+//   - a binding left behind by an in-pane /new: Codex can still hold the left
+//     thread open beside the new one, so the send fenced the left thread, its
+//     turn opened in the new one, and the submission marker refused every
+//     later send while the new thread's first turn ran.
 //
 // The one user thread the pane's live Codex process holds open is the
-// authority; ambiguous evidence (more than one open thread), subagent and
-// Guardian review threads (#2529) and a thread another live session owns are
-// never adopted. Only an unbound row falls back to the pane environment. Disk
+// authority, or else the one thread it holds beside the bound one once the
+// bound thread's turn has ended (session.Instance.CodexSuccessorThread). Other
+// ambiguous evidence (more than one other open thread), subagent and Guardian
+// review threads (#2529) and a thread another live session owns are never
+// adopted. Only an unbound row falls back to the pane environment. Disk
 // scans and terminal text are deliberately not identity sources here.
 func hydrateLegacyCodexIdentity(
 	inst *session.Instance,
@@ -127,6 +133,11 @@ func hydrateLegacyCodexIdentity(
 	}
 	stored := strings.TrimSpace(inst.CodexSessionID)
 	live := inst.LiveCodexUserThreadID()
+	successor, successorPending := false, false
+	if stored != "" && live == "" {
+		live, successorPending = inst.CodexSuccessorThread(codexAcceptanceGenerationScanBytes)
+		successor = live != ""
+	}
 	if stored != "" && (live == "" || live == stored) {
 		return nil
 	}
@@ -137,9 +148,11 @@ func hydrateLegacyCodexIdentity(
 		inst.CodexDetectedAt = previousDetectedAt
 	}
 
-	candidate, processOwned := live, live != ""
-	pending := false
-	if !processOwned && stored == "" {
+	candidate, processOwned := live, live != "" && !successorPending
+	// A successor with no rollout yet fences this send like a fresh
+	// composer's thread: in memory only, until its first turn verifies it.
+	pending := successorPending
+	if !processOwned && !pending && stored == "" {
 		candidate = inst.PendingCodexThreadID()
 		pending = candidate != ""
 	}
@@ -199,9 +212,13 @@ func hydrateLegacyCodexIdentity(
 		}
 	}
 	if stored != "" {
+		reason := "live_process_owns_new_thread"
+		if successor {
+			reason = "live_process_opened_new_thread"
+		}
 		_ = session.WriteSessionIDLifecycleEvent(session.SessionIDLifecycleEvent{
 			InstanceID: inst.ID, Tool: inst.Tool, Action: "rebind", Source: "send_live_process",
-			OldID: stored, NewID: inst.CodexSessionID, Reason: "live_process_owns_new_thread",
+			OldID: stored, NewID: inst.CodexSessionID, Reason: reason,
 		})
 	}
 	return nil

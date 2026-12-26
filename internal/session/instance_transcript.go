@@ -342,6 +342,55 @@ func codexTurnEndedByFromRolloutWithin(path, turnID string, at time.Time, maxSca
 	return ended, err
 }
 
+// codexBoundIdleSince reports whether the bound thread runs no turn now, and
+// since when: idle with a zero time when it has no rollout yet, idle since its
+// newest turn's end when that turn start is found and the turn has ended. A
+// running turn, or a turn start beyond the scan budget (unknowable), is not
+// idle.
+func (i *Instance) codexBoundIdleSince(maxScanBytes int64) (since time.Time, idle bool) {
+	path, err := i.codexRolloutPath()
+	if errors.Is(err, errNoExactContextArtifact) {
+		return time.Time{}, true
+	}
+	if err != nil {
+		return time.Time{}, false
+	}
+	turnID, _, end, err := codexNewestTurnSpan(path, maxScanBytes)
+	if err != nil || turnID == "" || end.IsZero() {
+		return time.Time{}, false
+	}
+	return end, true
+}
+
+// codexNewestTurnSpan returns the newest turn start in the rollout within
+// maxScan bytes of EOF, its start time and, once the turn has ended, its end
+// time. turnID is "" when no turn start lies within the budget; a time that
+// does not parse is zero.
+func codexNewestTurnSpan(path string, maxScan int64) (turnID string, start, end time.Time, err error) {
+	if maxScan <= 0 {
+		maxScan = codexTurnGenerationScanMaxBytes
+	}
+	_, err = scanCodexRolloutBackwardBounded(path, codexTurnGenerationInitialScanBytes, maxScan, func() func(codexRolloutRecord) bool {
+		turnID, start, end = "", time.Time{}, time.Time{}
+		ends := map[string]time.Time{}
+		return func(record codexRolloutRecord) bool {
+			if isCodexTurnStart(record) {
+				turnID = record.Payload.TurnID
+				start, _ = time.Parse(time.RFC3339Nano, record.Timestamp)
+				end = ends[turnID]
+				return true
+			}
+			if isCodexTurnEnd(record) {
+				if _, seen := ends[record.Payload.TurnID]; !seen {
+					ends[record.Payload.TurnID], _ = time.Parse(time.RFC3339Nano, record.Timestamp)
+				}
+			}
+			return false
+		}
+	})
+	return turnID, start, end, err
+}
+
 // CodexTurnEndedByWithBudget reports whether generation still names the newest
 // turn in the exact rollout bound to this instance and that turn had ended at
 // or before at: Codex sat at its prompt from then on, so input submitted later
@@ -398,9 +447,10 @@ func parseCodexLastAssistantMessage(lines []string, sessionID string) (*Response
 // "<codex session id>:<turn id>". It never derives identity from prompt or
 // response content.
 //
-// A thread the pane's live Codex process owns but has not yet written a
-// rollout for (fresh composer, no turn started) has no turn generation yet, so
-// it reports "" without error, like an empty rollout. The same "" also comes
+// A thread the pane's live Codex process holds open but has not yet written a
+// rollout for (fresh composer, no turn started; after /new the process still
+// holds the left thread too) has no turn generation yet, so it reports ""
+// without error, like an empty rollout. The same "" also comes
 // back when the newest turn start sits beyond the default backward ceiling —
 // a turn that has been emitting output for a long time pushes its own
 // turn-start record far from EOF — so callers that must not confuse the two
@@ -418,7 +468,7 @@ func (i *Instance) LatestCodexTurnGenerationWithBudget(maxScanBytes int64) (stri
 		maxScanBytes = codexTurnGenerationScanMaxBytes
 	}
 	path, err := i.codexRolloutPath()
-	if errors.Is(err, errNoExactContextArtifact) && i.LiveCodexThreadID() == i.CodexSessionID {
+	if errors.Is(err, errNoExactContextArtifact) && i.codexPaneHoldsThread(i.CodexSessionID) {
 		return "", nil
 	}
 	if err != nil {

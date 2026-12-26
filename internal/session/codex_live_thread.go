@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -73,19 +74,29 @@ func (i *Instance) LiveCodexThreadID() string {
 }
 
 func (i *Instance) liveCodexThreadID(pass *StatusUpdatePass) string {
-	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
+	ids, ok := i.liveCodexThreadIDs(pass)
+	if !ok || len(ids) != 1 {
 		return ""
+	}
+	return ids[0]
+}
+
+// liveCodexThreadIDs lists every thread the pane's live Codex process holds
+// open under this instance's Codex home (rollouts and writer locks), each
+// once, in the order first seen. ok is false when the probe is incomplete.
+func (i *Instance) liveCodexThreadIDs(pass *StatusUpdatePass) (ids []string, ok bool) {
+	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
+		return nil, false
 	}
 	paths, err := codexPaneOpenPaths(i, pass)
 	if err != nil {
-		return ""
+		return nil, false
 	}
 	lockDir := filepath.Join(ExpandPath(i.getCodexHomeDir()), "thread-writer-locks")
 	if resolved, err := filepath.EvalSymlinks(lockDir); err == nil {
 		lockDir = resolved
 	}
 	lockDir += string(filepath.Separator)
-	owned := ""
 	for _, path := range paths {
 		id := extractCodexSessionIDFromPath(path)
 		if id == "" && strings.HasPrefix(path, lockDir) {
@@ -93,15 +104,85 @@ func (i *Instance) liveCodexThreadID(pass *StatusUpdatePass) string {
 				id = m[1]
 			}
 		}
-		if id == "" {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, true
+}
+
+// codexPaneHoldsThread reports whether the pane's live Codex process holds
+// thread id open.
+func (i *Instance) codexPaneHoldsThread(id string) bool {
+	ids, ok := i.liveCodexThreadIDs(nil)
+	return ok && id != "" && slices.Contains(ids, id)
+}
+
+// CodexSuccessorThread returns the thread an in-pane /new (or /resume) moved
+// this session to while the row still names the thread it left. Codex can keep
+// the left thread's rollout open after /new, so the pane holds two threads and
+// LiveCodexThreadID names neither; a send bound to the left thread then fenced
+// a turn that opened in the new one, and its submission marker refused every
+// later send until it aged out.
+//
+// The successor is the one thread other than the bound one that the pane
+// holds open, and only once the bound thread runs no turn: a subagent or
+// review thread opens while its parent's turn runs, never after it ended.
+// pending reports a successor with no rollout yet (its first turn has not
+// started). One with a rollout must verify as this session's user thread and
+// its newest turn must have started after the bound thread's last turn ended:
+// a row already bound to the new thread never moves back to the left one the
+// pane still holds open. Any other evidence (no other thread, more than one,
+// an incomplete probe, an unverified or older rollout, a bound turn still
+// running or unknowable) returns "".
+func (i *Instance) CodexSuccessorThread(maxScanBytes int64) (id string, pending bool) {
+	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
+		return "", false
+	}
+	bound := strings.TrimSpace(i.CodexSessionID)
+	if bound == "" {
+		return "", false
+	}
+	ids, ok := i.liveCodexThreadIDs(nil)
+	if !ok {
+		return "", false
+	}
+	successor := ""
+	for _, held := range ids {
+		if held == bound {
 			continue
 		}
-		if owned != "" && owned != id {
-			return ""
+		if successor != "" {
+			return "", false
 		}
-		owned = id
+		successor = held
 	}
-	return owned
+	if successor == "" {
+		return "", false
+	}
+	boundIdleSince, idle := i.codexBoundIdleSince(maxScanBytes)
+	if !idle {
+		return "", false
+	}
+	matches, err := exactCodexRolloutMatches(successor, i.getCodexHomeDir())
+	if err != nil {
+		return "", false
+	}
+	if len(matches) == 0 {
+		return successor, true
+	}
+	if i.verifiedCodexThread(successor) == "" {
+		return "", false
+	}
+	path, err := uniqueRegularArtifact(matches, "rollout for "+successor)
+	if err != nil {
+		return "", false
+	}
+	turnID, startedAt, _, err := codexNewestTurnSpan(path, maxScanBytes)
+	if err != nil || turnID == "" || startedAt.IsZero() || !startedAt.After(boundIdleSince) {
+		return "", false
+	}
+	return successor, false
 }
 
 // LiveCodexUserThreadID returns the live thread once its rollout verifies ownership.
