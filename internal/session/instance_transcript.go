@@ -305,6 +305,63 @@ func codexTurnTookInputSinceFromRolloutWithin(path, turnID string, since time.Ti
 	return took, err
 }
 
+// isCodexTurnEnd reports whether a rollout record ends the turn it names: a
+// completion, or an interrupt that returned Codex to its prompt.
+func isCodexTurnEnd(record codexRolloutRecord) bool {
+	if record.Type != "event_msg" || record.Payload.TurnID == "" {
+		return false
+	}
+	switch record.Payload.Type {
+	case "task_complete", "turn_complete", "turn_aborted":
+		return true
+	}
+	return false
+}
+
+// codexTurnEndedByFromRolloutWithin reports whether turnID is the newest turn
+// in the rollout and its end is recorded at or before at. A newer turn start,
+// a missing or later end, or an unreadable end timestamp all report false.
+func codexTurnEndedByFromRolloutWithin(path, turnID string, at time.Time, maxScan int64) (bool, error) {
+	ended := false
+	_, err := scanCodexRolloutBackwardBounded(path, codexTurnGenerationInitialScanBytes, maxScan, func() func(codexRolloutRecord) bool {
+		ended = false
+		var end time.Time
+		return func(record codexRolloutRecord) bool {
+			if isCodexTurnStart(record) {
+				if record.Payload.TurnID == turnID && !end.IsZero() && !end.After(at) {
+					ended = true
+				}
+				return true
+			}
+			if isCodexTurnEnd(record) && record.Payload.TurnID == turnID && end.IsZero() {
+				end, _ = time.Parse(time.RFC3339Nano, record.Timestamp)
+			}
+			return false
+		}
+	})
+	return ended, err
+}
+
+// CodexTurnEndedByWithBudget reports whether generation still names the newest
+// turn in the exact rollout bound to this instance and that turn had ended at
+// or before at: Codex sat at its prompt from then on, so input submitted later
+// had to open a new turn. Like CodexTurnTookInputSince it reads no prompt or
+// response content. A non-positive budget keeps the default.
+func (i *Instance) CodexTurnEndedByWithBudget(generation string, at time.Time, maxScanBytes int64) (bool, error) {
+	if maxScanBytes <= 0 {
+		maxScanBytes = codexTurnGenerationScanMaxBytes
+	}
+	turnID, found := strings.CutPrefix(generation, i.CodexSessionID+":")
+	if i.CodexSessionID == "" || !found || turnID == "" {
+		return false, nil
+	}
+	path, err := i.codexRolloutPath()
+	if err != nil {
+		return false, err
+	}
+	return codexTurnEndedByFromRolloutWithin(path, turnID, at, maxScanBytes)
+}
+
 func (i *Instance) getCodexLastResponse() (*ResponseOutput, error) {
 	lines, err := i.codexRolloutTail()
 	if err != nil {

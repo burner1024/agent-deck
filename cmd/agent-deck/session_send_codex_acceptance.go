@@ -274,8 +274,8 @@ func acquireCodexAcceptanceGuard(inst *session.Instance, timeout time.Duration) 
 		lock.Release()
 		return nil, errCodexGenerationUnavailable
 	}
-	if _, err := session.ReconcileCodexSubmissionMarker(
-		inst.ID, inst.CodexSessionID, fence.priorTurnGeneration, codexAcceptanceTookInputSince(inst),
+	if _, err := session.ReconcileCodexSubmissionMarkerWith(
+		inst.ID, inst.CodexSessionID, fence.priorTurnGeneration, codexAcceptanceEvidence(inst),
 	); err != nil {
 		lock.Release()
 		return nil, err
@@ -398,6 +398,26 @@ func codexAcceptanceGeneration(inst *session.Instance) (string, error) {
 func codexAcceptanceTookInputSince(inst *session.Instance) func(string, time.Time) (bool, error) {
 	return func(generation string, since time.Time) (bool, error) {
 		return inst.CodexTurnTookInputSinceWithBudget(generation, since, codexAcceptanceGenerationScanBytes)
+	}
+}
+
+// codexUnacceptedSubmissionAfter is how long a submitted attempt may go with
+// no turn before an idle Codex is taken to have dropped it. It is the send's
+// own default timeout: a sender waiting on the attempt has given up by then,
+// and it is far past the accepted-turn poll window in which an idle Codex
+// opens the turn.
+const codexUnacceptedSubmissionAfter = sessionSendDefaultTimeout
+
+// codexAcceptanceEvidence is the rollout evidence the acceptance path and
+// conditional archive hand to ReconcileCodexSubmissionMarkerWith, read with
+// the acceptance budget throughout.
+func codexAcceptanceEvidence(inst *session.Instance) session.CodexSubmissionEvidence {
+	return session.CodexSubmissionEvidence{
+		TookInputSince: codexAcceptanceTookInputSince(inst),
+		TurnEndedBy: func(generation string, at time.Time) (bool, error) {
+			return inst.CodexTurnEndedByWithBudget(generation, at, codexAcceptanceGenerationScanBytes)
+		},
+		UnacceptedAfter: codexUnacceptedSubmissionAfter,
 	}
 }
 

@@ -133,6 +133,60 @@ func ReconcileCodexSubmissionMarker(
 	instanceID, codexSessionID, currentGeneration string,
 	tookInputSince func(generation string, since time.Time) (bool, error),
 ) (string, error) {
+	return ReconcileCodexSubmissionMarkerWith(instanceID, codexSessionID, currentGeneration, CodexSubmissionEvidence{
+		TookInputSince: tookInputSince,
+	})
+}
+
+// CodexSubmissionEvidence is what the rollout can show about an earlier
+// attempt whose turn generation has not moved.
+type CodexSubmissionEvidence struct {
+	// TookInputSince reports that the running turn took up user input
+	// recorded at or after since (issue #2836). Nil for none.
+	TookInputSince func(generation string, since time.Time) (bool, error)
+	// TurnEndedBy reports that generation is still the newest turn and had
+	// ended at or before at. Nil for none.
+	TurnEndedBy func(generation string, at time.Time) (bool, error)
+	// UnacceptedAfter is how long a submitted attempt may go without a turn
+	// before an idle Codex is taken to have dropped it. Zero disables it.
+	UnacceptedAfter time.Duration
+	// Now is the reconcile time; zero means time.Now.
+	Now time.Time
+}
+
+// unaccepted reports whether marker records a submission Codex never took:
+// the send saw it submitted, Codex was already idle at the prompt (the fence
+// turn had ended before the attempt began), and no turn opened in the
+// UnacceptedAfter window since. An idle Codex opens a turn for submitted
+// input within seconds, so this is a submission the pane dropped (a relaunch
+// still restoring the thread), not one in flight. Prepared and
+// transport-ambiguous attempts carry no submission evidence and stay manual.
+func (e CodexSubmissionEvidence) unaccepted(marker *CodexSubmissionMarker, generation string) bool {
+	if marker.Phase != CodexSubmissionPhaseSubmitted || generation == "" ||
+		e.TurnEndedBy == nil || e.UnacceptedAfter <= 0 {
+		return false
+	}
+	now := e.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if now.Sub(marker.UpdatedAt) < e.UnacceptedAfter {
+		return false
+	}
+	ended, err := e.TurnEndedBy(generation, marker.CreatedAt)
+	return err == nil && ended
+}
+
+// ReconcileCodexSubmissionMarkerWith is ReconcileCodexSubmissionMarker with
+// the full evidence set. Besides a newer generation and mid-turn input, it
+// clears a submitted attempt that an idle Codex never opened a turn for (see
+// CodexSubmissionEvidence.unaccepted): left in place, such a marker refused
+// every later send until an operator removed it by hand.
+func ReconcileCodexSubmissionMarkerWith(
+	instanceID, codexSessionID, currentGeneration string,
+	evidence CodexSubmissionEvidence,
+) (string, error) {
+	tookInputSince := evidence.TookInputSince
 	marker, found, err := readCodexSubmissionMarker(codexSessionID)
 	if err != nil || !found {
 		return "", err
@@ -155,7 +209,7 @@ func ReconcileCodexSubmissionMarker(
 		if currentGeneration != "" && tookInputSince != nil {
 			took, evidenceErr = tookInputSince(currentGeneration, marker.CreatedAt)
 		}
-		if !took || evidenceErr != nil {
+		if (!took || evidenceErr != nil) && !evidence.unaccepted(marker, currentGeneration) {
 			path, pathErr := codexSubmissionMarkerPath(codexSessionID)
 			if pathErr != nil {
 				return "", pathErr

@@ -661,7 +661,7 @@ func conditionalArchiveTurnComplete(inst *session.Instance, peers []*session.Ins
 		if response.CodexTurnGeneration != latestTurn {
 			return &turnIncompleteError{"conditional archive refused: latest Codex turn is not the completed response"}
 		}
-		if _, err := session.ReconcileCodexSubmissionMarker(inst.ID, inst.CodexSessionID, latestTurn, inst.CodexTurnTookInputSince); err != nil {
+		if _, err := session.ReconcileCodexSubmissionMarkerWith(inst.ID, inst.CodexSessionID, latestTurn, codexAcceptanceEvidence(inst)); err != nil {
 			return fmt.Errorf("conditional archive refused: %w", err)
 		}
 	} else if session.IsClaudeCompatible(inst.Tool) {
