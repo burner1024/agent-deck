@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,39 +63,115 @@ func (s *StateDB) backupDBFile() error {
 	return nil
 }
 
-// withBusyRetry runs op with linear backoff (10ms, 20ms, 30ms, 40ms, 50ms;
-// ~150ms total) when op fails with SQLITE_BUSY. Non-BUSY errors are returned
-// immediately; the final BUSY error is returned if every attempt fails.
+// writerBusyTimeout is SQLite's own wait for a lock a peer connection holds,
+// set on every read-write connection (Open, OpenExisting). 15 s, up from 5 s:
+// with dozens of sessions and their status pollers sharing one state.db, a
+// writer can queue behind many short peer transactions, and a send, launch or
+// stop should wait that queue out rather than fail with SQLITE_BUSY. The
+// recall store's writer uses the same 15 s. Read-only connections keep 5 s:
+// in WAL mode a reader does not wait on writers.
+const writerBusyTimeout = "_pragma=busy_timeout(15000)"
+
+// busyRetryBudget bounds withBusyRetry in wall-clock time from the first
+// attempt. A deferred transaction that read first cannot upgrade to a write
+// past a concurrent commit in WAL mode: SQLite returns SQLITE_BUSY at once,
+// without its busy handler, so this retry is the only wait that case gets.
+// The old budget (5 attempts, about 150 ms) was shorter than one burst of peer
+// writes. 5 s matches the busy_timeout writers had before. An attempt that
+// spent the whole busy_timeout already overruns the budget and is not retried.
+// A variable so tests can shorten it.
+var busyRetryBudget = 5 * time.Second
+
+// The backoff doubles from busyRetryFirstDelay up to busyRetryMaxDelay, so a
+// writer resumes soon after the lock frees. Each sleep is jittered to 50-100%
+// of its step: processes that met the same lock do not retry in lockstep.
+const (
+	busyRetryFirstDelay = 10 * time.Millisecond
+	busyRetryMaxDelay   = 250 * time.Millisecond
+)
+
+// BusyCounters counts this process's SQLITE_BUSY results in withBusyRetry.
+type BusyCounters struct {
+	// Busy counts attempts that returned SQLITE_BUSY.
+	Busy uint64
+	// Contended counts operations that met SQLITE_BUSY at least once.
+	Contended uint64
+	// Exhausted counts operations still failing with SQLITE_BUSY when the
+	// retry budget ran out.
+	Exhausted uint64
+}
+
+var busyAttempts, busyContended, busyExhausted atomic.Uint64
+
+// BusyStats returns this process's SQLITE_BUSY counters.
+func BusyStats() BusyCounters {
+	return BusyCounters{
+		Busy:      busyAttempts.Load(),
+		Contended: busyContended.Load(),
+		Exhausted: busyExhausted.Load(),
+	}
+}
+
+// withBusyRetry runs op again while it fails with SQLITE_BUSY, with jittered
+// exponential backoff, until busyRetryBudget has passed. Non-BUSY errors are
+// returned immediately; the final BUSY error is returned once the budget is
+// spent.
 //
-// WAL + busy_timeout=5000 handles most contention internally, but the
-// modernc.org/sqlite driver still surfaces transient BUSY at the application
-// level under heavy multi-writer load (multiple processes plus goroutines).
-// This helper acts as a belt-and-suspenders retry. Pulled out of
-// SaveWatcherEvent (the original site) so every short-lived writer can use
-// the same policy.
+// WAL + busy_timeout handles most contention internally, but SQLite skips its
+// busy handler when a read transaction upgrades to a write (see
+// busyRetryBudget), and the modernc.org/sqlite driver surfaces that BUSY at
+// the application level under multi-writer load (multiple processes plus
+// goroutines). Pulled out of SaveWatcherEvent (the original site) so every
+// short-lived writer uses the same policy.
+//
+// Every operation that met SQLITE_BUSY logs one line with its attempts, its
+// wait and the process's counters (BusyStats), so contention is measurable
+// from the logs.
 //
 // op MUST be idempotent or otherwise safe to retry (e.g. idempotent UPDATEs,
 // INSERT OR IGNORE/REPLACE, DELETE).
 func withBusyRetry(op func() error) error {
-	const attempts = 5
-	var err error
-	for attempt := 0; attempt < attempts; attempt++ {
-		err = op()
-		if err == nil {
-			return nil
-		}
+	start := time.Now()
+	step := busyRetryFirstDelay
+	busy := 0
+	for {
+		err := op()
 		if !isSQLiteBusy(err) {
+			if busy > 0 {
+				slog.Warn("statedb: SQLITE_BUSY waited",
+					slog.Int("attempts", busy+1),
+					slog.Int64("waited_ms", time.Since(start).Milliseconds()),
+					slog.Bool("ok", err == nil),
+					slog.Uint64("busy_total", busyAttempts.Load()),
+					slog.Uint64("contended_total", busyContended.Load()),
+					slog.Uint64("exhausted_total", busyExhausted.Load()))
+			}
 			return err
 		}
-		if attempt == 1 {
-			slog.Warn("statedb: SQLITE_BUSY retry", slog.Int("attempt", attempt+1), slog.String("err", err.Error()))
+		busy++
+		busyAttempts.Add(1)
+		if busy == 1 {
+			busyContended.Add(1)
 		}
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+		waited := time.Since(start)
+		if waited >= busyRetryBudget {
+			busyExhausted.Add(1)
+			slog.Error("statedb: SQLITE_BUSY exhausted retries",
+				slog.Int("attempts", busy),
+				slog.Int64("waited_ms", waited.Milliseconds()),
+				slog.Uint64("busy_total", busyAttempts.Load()),
+				slog.Uint64("contended_total", busyContended.Load()),
+				slog.Uint64("exhausted_total", busyExhausted.Load()),
+				slog.String("err", err.Error()))
+			return err
+		}
+		sleep := step/2 + rand.N(step/2+1) //nolint:gosec // G404: retry jitter, not crypto
+		if left := busyRetryBudget - waited; sleep > left {
+			sleep = left
+		}
+		time.Sleep(sleep)
+		step = min(step*2, busyRetryMaxDelay)
 	}
-	if err != nil {
-		slog.Error("statedb: SQLITE_BUSY exhausted retries", slog.Int("attempts", attempts), slog.String("err", err.Error()))
-	}
-	return err
 }
 
 // SchemaVersion tracks the current database schema version.
@@ -396,7 +473,7 @@ func OpenCreating(dbPath string) (*StateDB, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	dsn, err := FileDSN(dbPath, "mode=rw&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)")
+	dsn, err := FileDSN(dbPath, "mode=rw&"+writerBusyTimeout+"&_pragma=foreign_keys(on)")
 	if err != nil {
 		return nil, created, err
 	}
@@ -417,7 +494,7 @@ func OpenExisting(dbPath string) (*StateDB, error) {
 	}
 	tightenPrivate(dbPath)
 	// mode=rw: SQLite fails instead of creating a missing file.
-	dsn, err := FileDSN(dbPath, "mode=rw&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)")
+	dsn, err := FileDSN(dbPath, "mode=rw&"+writerBusyTimeout+"&_pragma=foreign_keys(on)")
 	if err != nil {
 		return nil, err
 	}

@@ -100,7 +100,7 @@ func (i *Instance) ApplyObservedLastActivity(t time.Time) bool {
 //
 // Deliberately memory-only: the SQLite flush lives in persistLastActivity,
 // which callers invoke AFTER releasing i.mu. WriteLastActivityAt goes
-// through withBusyRetry on connections with busy_timeout=5000, so under
+// through withBusyRetry on connections with a 15 s busy_timeout, so under
 // contention a single write can stall for seconds — and i.mu gates the TUI
 // render path, so holding it across the write would freeze the UI
 // (CodeRabbit finding on #1847).

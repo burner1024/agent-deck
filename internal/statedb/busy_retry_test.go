@@ -60,20 +60,155 @@ func TestWithBusyRetry_DoesNotRetryNonBusy(t *testing.T) {
 	}
 }
 
+// shortBusyRetryBudget sets busyRetryBudget to d for the test.
+func shortBusyRetryBudget(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := busyRetryBudget
+	busyRetryBudget = d
+	t.Cleanup(func() { busyRetryBudget = old })
+}
+
 func TestWithBusyRetry_ExhaustsRetries(t *testing.T) {
+	shortBusyRetryBudget(t, 100*time.Millisecond)
+	before := BusyStats()
 	calls := 0
+	start := time.Now()
 	err := withBusyRetry(func() error {
 		calls++
 		return fakeBusyErr
 	})
+	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatalf("expected error after exhausted retries, got nil")
 	}
 	if !isSQLiteBusy(err) {
 		t.Errorf("expected busy error, got %v", err)
 	}
-	if calls != 5 {
-		t.Errorf("expected 5 attempts, got %d", calls)
+	if calls < 2 {
+		t.Errorf("expected retries within the budget, got %d attempts", calls)
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Errorf("gave up after %v, before the %v budget", elapsed, 100*time.Millisecond)
+	}
+	after := BusyStats()
+	if got := after.Busy - before.Busy; got != uint64(calls) {
+		t.Errorf("Busy counter rose by %d, want %d (one per busy attempt)", got, calls)
+	}
+	if got := after.Contended - before.Contended; got != 1 {
+		t.Errorf("Contended counter rose by %d, want 1", got)
+	}
+	if got := after.Exhausted - before.Exhausted; got != 1 {
+		t.Errorf("Exhausted counter rose by %d, want 1", got)
+	}
+}
+
+// TestWithBusyRetry_CountsResolvedContention: an operation that met BUSY
+// twice and then succeeded counts two busy attempts and one contended
+// operation, and no exhaustion.
+func TestWithBusyRetry_CountsResolvedContention(t *testing.T) {
+	before := BusyStats()
+	calls := 0
+	err := withBusyRetry(func() error {
+		calls++
+		if calls < 3 {
+			return fakeBusyErr
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected nil after retries, got %v", err)
+	}
+	after := BusyStats()
+	if got := after.Busy - before.Busy; got != 2 {
+		t.Errorf("Busy counter rose by %d, want 2", got)
+	}
+	if got := after.Contended - before.Contended; got != 1 {
+		t.Errorf("Contended counter rose by %d, want 1", got)
+	}
+	if got := after.Exhausted - before.Exhausted; got != 0 {
+		t.Errorf("Exhausted counter rose by %d, want 0", got)
+	}
+}
+
+// TestWithBusyRetry_NoContentionCountsNothing: a first-try success leaves
+// the counters alone.
+func TestWithBusyRetry_NoContentionCountsNothing(t *testing.T) {
+	before := BusyStats()
+	if err := withBusyRetry(func() error { return nil }); err != nil {
+		t.Fatalf("expected nil, got %v", err)
+	}
+	if after := BusyStats(); after != before {
+		t.Errorf("counters moved without contention: before %+v, after %+v", before, after)
+	}
+}
+
+// TestOpen_WriterBusyTimeout: every read-write connection waits 15 s for a
+// peer's lock, set per connection through the DSN.
+func TestOpen_WriterBusyTimeout(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	check := func(name string, s *StateDB) {
+		t.Helper()
+		ctx := context.Background()
+		// Two pinned connections: the pragma must hold on a fresh pool
+		// connection, not only on the one that opened the database.
+		for i := 0; i < 2; i++ {
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				t.Fatalf("%s conn: %v", name, err)
+			}
+			defer conn.Close()
+			var ms int
+			if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&ms); err != nil {
+				t.Fatalf("%s PRAGMA busy_timeout: %v", name, err)
+			}
+			if ms != 15000 {
+				t.Errorf("%s connection %d busy_timeout = %d, want 15000", name, i, ms)
+			}
+		}
+	}
+	check("Open", db)
+	existing, err := OpenExisting(dbPath)
+	if err != nil {
+		t.Fatalf("OpenExisting: %v", err)
+	}
+	t.Cleanup(func() { existing.Close() })
+	check("OpenExisting", existing)
+}
+
+// TestWriteStatus_OutlastsLongPeerLock: a peer holding the write lock for
+// 400 ms, longer than the old ~150 ms retry budget, no longer fails a writer
+// whose SQLITE_BUSY comes back at once (busy_timeout=0 here stands in for the
+// read-to-write upgrade, which skips SQLite's busy handler).
+func TestWriteStatus_OutlastsLongPeerLock(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	db := openSingleConnDB(t, dbPath)
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if err := db.SaveInstance(&InstanceRow{
+		ID: "inst-1", Title: "t", ProjectPath: "/tmp", GroupPath: "g",
+		Tool: "shell", Status: "idle", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("SaveInstance: %v", err)
+	}
+
+	before := BusyStats()
+	lockHeld := briefWriteLock(t, dbPath, 400*time.Millisecond)
+	if err := db.WriteStatus("inst-1", "running", "shell"); err != nil {
+		t.Fatalf("WriteStatus behind a 400 ms peer lock: %v", err)
+	}
+	<-lockHeld
+	after := BusyStats()
+	if after.Contended == before.Contended {
+		t.Errorf("WriteStatus met the peer lock but Contended did not rise: %+v", after)
+	}
+	if after.Exhausted != before.Exhausted {
+		t.Errorf("Exhausted rose by %d, want 0", after.Exhausted-before.Exhausted)
 	}
 }
 
