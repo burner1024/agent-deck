@@ -608,10 +608,6 @@ func (i *Instance) applyTerminatedPaneStatus() {
 
 // Moved from instance_transcript.go: reachable only from tests.
 
-func latestCodexTurnIDFromRollout(path string) (string, error) {
-	return codexRolloutNewestTurnID(path, nil)
-}
-
 // codexTurnTookInputSinceFromRollout reports whether turnID is the newest turn
 // in the rollout and took up user input recorded at or after since, beyond
 // the input that opened it (issue #2836). Codex starts no turn for input sent
