@@ -181,9 +181,12 @@ compactions to an 88 MB, 9066-line rollout, its start fell beyond 64 MiB, and
 the marker refused every send again (`ErrCodexGenerationUndeterminable`).
 The turn readers (`internal/session/codex_turn_start.go`) now read the whole
 rollout: a backward search for the newest turn start that parses only lines
-naming a turn start, memoised per instance so a repeat reads only what was
-appended, then a forward pass from that start for the input and end
-questions that parses only lines that can answer them. `""` now means the
+naming a turn start, then a forward pass from that start for the input and
+end questions that parses only lines that can answer them. Nothing is
+remembered between reads, so a rollout rewritten in place cannot hide a newer
+turn. Lines are found with a 1 MiB buffer; a line longer than 1 MiB is decoded
+from its first 1 MiB, and one whose head ends before a field its kind needs is
+an error, never a guess. `""` now means the
 rollout holds no turn start at all; a marker fenced on a turn such a rollout
 no longer holds stays refused for an operator. Test:
 `TestCodexMarkerClearsWhenTheRunningTurnStartIsFarBehind`.

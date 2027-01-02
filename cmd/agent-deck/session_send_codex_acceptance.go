@@ -541,8 +541,8 @@ func waitForAcceptedCodexTurn(
 
 // pollAcceptedCodexTurn polls generation until it names a turn newer than the
 // fence or codexAcceptedTurnPollTimeout passes. A read searches the rollout
-// back to its newest turn start (memoised, but still a stat and a read), so a
-// poll is skipped while rolloutVersion (path, size and mtime of the
+// back to its newest turn start, which can be far from EOF, so a poll is
+// skipped while rolloutVersion (path, size and mtime of the
 // append-only rollout) is unchanged since the last read: the newest turn start
 // cannot have moved. The version is taken before the read, so a write racing
 // the read only changes the next version and forces one more read; it never

@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -14,18 +15,24 @@ import (
 // many MiB back (one lay past 64 MiB back in an 88 MB rollout after three
 // compactions), and the submission marker then refused every later send.
 //
-// They stay cheap on a large rollout by parsing only lines that can matter.
-// Codex writes its rollout with serde_json, which escapes no ASCII letter or
-// underscore, so a record's type names appear in its line verbatim: a line
-// without them is skipped after a substring search. What is left costs one
-// backward pass from EOF to the newest turn start (memoised per instance, so a
-// repeat costs only the bytes appended since) and, for the input and end
-// questions, one forward pass from that start to EOF.
+// Each read starts from the file as it is: nothing is remembered between
+// reads, because a rollout rewritten in place (same inode, same remembered
+// line) would otherwise hide a newer turn start from a marker decision.
+//
+// Memory stays bounded however long a record is. Lines are found with one
+// chunk-sized buffer, and a line is parsed only when it names a record type
+// that can matter: Codex writes its rollout with serde_json, which escapes no
+// ASCII letter or underscore, so those names appear in the line verbatim. A
+// line up to codexRecordHeadBytes is parsed whole; a longer one is decoded
+// from that head (see decodeCodexRolloutLine).
 
-// codexTurnReadChunkBytes is the read size of the turn readers. A line longer
-// than one chunk (a compaction record carries the whole replacement history)
-// widens the read to its own length, so no byte is copied more than twice.
-const codexTurnReadChunkBytes = int64(1 << 20)
+const (
+	// codexTurnReadChunkBytes is the read size of the turn readers.
+	codexTurnReadChunkBytes = int64(1 << 20)
+	// codexRecordHeadBytes is the longest line parsed whole, and the head
+	// of a longer line that is decoded.
+	codexRecordHeadBytes = int64(1 << 20)
+)
 
 var (
 	codexTurnStartMarks = [][]byte{[]byte("task_started"), []byte("turn_started")}
@@ -33,13 +40,323 @@ var (
 	codexUserInputMarks = [][]byte{[]byte("user_message"), []byte("UserMessage")}
 )
 
-func lineHasAny(line []byte, marks [][]byte) bool {
+// codexMarkMatcher finds marks in a line read in pieces: a mark may straddle
+// two pieces, so the bytes next to each piece boundary are kept.
+type codexMarkMatcher struct {
+	marks   [][]byte
+	overlap int    // the longest mark, less one
+	edge    []byte // up to overlap bytes of the line next to the boundary
+	joint   []byte // scratch for a boundary check
+}
+
+func newCodexMarkMatcher(marks [][]byte) *codexMarkMatcher {
+	longest := 0
 	for _, mark := range marks {
-		if bytes.Contains(line, mark) {
+		longest = max(longest, len(mark))
+	}
+	overlap := max(longest-1, 0)
+	return &codexMarkMatcher{
+		marks: marks, overlap: overlap,
+		edge: make([]byte, 0, overlap), joint: make([]byte, 0, 2*overlap),
+	}
+}
+
+func (m *codexMarkMatcher) contains(data []byte) bool {
+	for _, mark := range m.marks {
+		if bytes.Contains(data, mark) {
 			return true
 		}
 	}
 	return false
+}
+
+// later reports whether a mark lies in piece, read after the kept edge, or
+// across the two, and keeps piece's tail as the next edge.
+func (m *codexMarkMatcher) later(piece []byte) bool {
+	found := m.contains(piece)
+	if !found && len(m.edge) > 0 {
+		m.joint = append(append(m.joint[:0], m.edge...), piece[:min(len(piece), m.overlap)]...)
+		found = m.contains(m.joint)
+	}
+	if len(piece) >= m.overlap {
+		m.edge = append(m.edge[:0], piece[len(piece)-m.overlap:]...)
+	} else {
+		m.joint = append(append(m.joint[:0], m.edge...), piece...)
+		m.edge = append(m.edge[:0], m.joint[max(0, len(m.joint)-m.overlap):]...)
+	}
+	return found
+}
+
+// earlier is later for a backward read: piece lies before the kept edge, and
+// its head becomes the next edge.
+func (m *codexMarkMatcher) earlier(piece []byte) bool {
+	found := m.contains(piece)
+	if !found && len(m.edge) > 0 {
+		m.joint = append(append(m.joint[:0], piece[max(0, len(piece)-m.overlap):]...), m.edge...)
+		found = m.contains(m.joint)
+	}
+	m.joint = append(append(m.joint[:0], piece[:min(len(piece), m.overlap)]...), m.edge...)
+	m.edge = append(m.edge[:0], m.joint[:min(len(m.joint), m.overlap)]...)
+	return found
+}
+
+func (m *codexMarkMatcher) reset() { m.edge = m.edge[:0] }
+
+// scanCodexLinesBackward offers the non-empty lines of [from, to) to visit
+// newest first, as the offsets [start, end) without the newline and whether
+// the line holds a mark, until visit reports it is done. from must begin a
+// line.
+func scanCodexLinesBackward(r io.ReaderAt, from, to int64, marks [][]byte, visit func(start, end int64, marked bool) (bool, error)) error {
+	matcher := newCodexMarkMatcher(marks)
+	buf := make([]byte, codexTurnReadChunkBytes)
+	end, marked := to, false
+	for pos := to; pos > from; {
+		begin := max(from, pos-codexTurnReadChunkBytes)
+		seg := buf[:pos-begin]
+		if _, err := r.ReadAt(seg, begin); err != nil {
+			return err
+		}
+		for {
+			nl := bytes.LastIndexByte(seg, '\n')
+			marked = matcher.earlier(seg[nl+1:]) || marked
+			if nl < 0 {
+				break // the line goes on before this chunk
+			}
+			if start := begin + int64(nl) + 1; end > start {
+				if done, err := visit(start, end, marked); done || err != nil {
+					return err
+				}
+			}
+			end, marked = begin+int64(nl), false
+			matcher.reset()
+			seg = seg[:nl]
+		}
+		pos = begin
+	}
+	if end > from {
+		_, err := visit(from, end, marked)
+		return err
+	}
+	return nil
+}
+
+// codexRolloutLine is one non-empty line offered by scanCodexLinesForward.
+// head is only valid during the visit.
+type codexRolloutLine struct {
+	start  int64  // where the line begins
+	length int64  // without its newline
+	head   []byte // the whole line, or its first codexRecordHeadBytes
+	marked bool   // the line holds one of the scan's marks
+}
+
+func (l codexRolloutLine) record() (codexRolloutRecord, bool, error) {
+	return decodeCodexRolloutLine(l.head, l.length, l.start)
+}
+
+// scanCodexLinesForward offers the non-empty lines of [from, to) to visit in
+// file order until visit reports it is done.
+func scanCodexLinesForward(r io.ReaderAt, from, to int64, marks [][]byte, visit func(codexRolloutLine) (bool, error)) error {
+	matcher := newCodexMarkMatcher(marks)
+	buf := make([]byte, codexTurnReadChunkBytes)
+	line := codexRolloutLine{start: from, head: make([]byte, 0, codexRecordHeadBytes)}
+	emit := func(next int64) (bool, error) {
+		done, err := false, error(nil)
+		if line.length > 0 {
+			done, err = visit(line)
+		}
+		line = codexRolloutLine{start: next, head: line.head[:0]}
+		matcher.reset()
+		return done, err
+	}
+	for pos := from; pos < to; {
+		seg := buf[:min(codexTurnReadChunkBytes, to-pos)]
+		if _, err := r.ReadAt(seg, pos); err != nil {
+			return err
+		}
+		for len(seg) > 0 {
+			nl := bytes.IndexByte(seg, '\n')
+			piece := seg
+			if nl >= 0 {
+				piece = seg[:nl]
+			}
+			line.marked = matcher.later(piece) || line.marked
+			if room := codexRecordHeadBytes - int64(len(line.head)); room > 0 {
+				line.head = append(line.head, piece[:min(int64(len(piece)), room)]...)
+			}
+			line.length += int64(len(piece))
+			if nl < 0 {
+				pos += int64(len(seg))
+				break
+			}
+			pos += int64(nl) + 1
+			if done, err := emit(pos); done || err != nil {
+				return err
+			}
+			seg = seg[nl+1:]
+		}
+	}
+	_, err := emit(to)
+	return err
+}
+
+// Fields a truncated head may or may not reach.
+const (
+	codexSeenTimestamp = 1 << iota
+	codexSeenType
+	codexSeenPayloadType
+	codexSeenRole
+	codexSeenTurnID
+	codexSeenItemType
+)
+
+// decodeCodexRolloutLine decodes a rollout line from head: the whole line
+// when length fits codexRecordHeadBytes, as json.Unmarshal does, otherwise its
+// first codexRecordHeadBytes, field by field until the head ends. ok is false
+// for a line that is no record. A long line whose head ends before a field
+// its kind is judged by is an error: guessing that field would let a turn
+// start, end or input pass unseen. Codex writes timestamp, type, payload type
+// and turn id before any payload text, so a real record's head holds them.
+func decodeCodexRolloutLine(head []byte, length, offset int64) (record codexRolloutRecord, ok bool, err error) {
+	if length <= int64(len(head)) {
+		return record, json.Unmarshal(bytes.TrimSpace(head), &record) == nil, nil
+	}
+	record, seen, ok := walkCodexRecordHead(head)
+	if !ok {
+		return record, false, nil
+	}
+	if missing := codexHeadMissing(record, seen); missing != "" {
+		return record, false, fmt.Errorf("Codex rollout record at byte %d is %d bytes long and its first %d bytes end before its %s",
+			offset, length, len(head), missing)
+	}
+	return record, true, nil
+}
+
+// codexHeadMissing names the first field record's kind is judged by that the
+// head did not reach, or "".
+func codexHeadMissing(record codexRolloutRecord, seen int) string {
+	need := codexSeenType
+	switch record.Type {
+	case "event_msg":
+		need |= codexSeenPayloadType
+		switch record.Payload.Type {
+		case "task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted":
+			need |= codexSeenTurnID | codexSeenTimestamp
+		case "item_completed", "item_started":
+			need |= codexSeenTurnID | codexSeenItemType | codexSeenTimestamp
+		case "user_message":
+			// Codex's user_message event carries no turn id; one the head
+			// misses reads as none, as a whole line without it does.
+			need |= codexSeenTimestamp
+		}
+	case "response_item":
+		need |= codexSeenPayloadType
+		if record.Payload.Type == "message" {
+			need |= codexSeenRole
+		}
+	}
+	for _, field := range []struct {
+		bit  int
+		name string
+	}{
+		{codexSeenType, "type"}, {codexSeenTimestamp, "timestamp"}, {codexSeenPayloadType, "payload type"},
+		{codexSeenTurnID, "turn id"}, {codexSeenItemType, "item type"}, {codexSeenRole, "role"},
+	} {
+		if need&field.bit != 0 && seen&field.bit == 0 {
+			return field.name
+		}
+	}
+	return ""
+}
+
+// walkCodexRecordHead reads the fields of codexRolloutRecord from the head
+// of a line, in any order, until the head ends. seen has a bit for each field
+// read. ok is false when the head is no JSON object or a field has the wrong
+// type, which json.Unmarshal would refuse too.
+func walkCodexRecordHead(head []byte) (record codexRolloutRecord, seen int, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(head))
+	str := func(bit int, dst *string) bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return true // the head ended inside the value
+		}
+		s, isString := tok.(string)
+		if !isString {
+			return tok == nil // null leaves the field empty, as json.Unmarshal does
+		}
+		*dst, seen = s, seen|bit
+		return true
+	}
+	object := func(field func(key string) bool) bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		if tok == nil {
+			return true
+		}
+		if tok != json.Delim('{') {
+			return false
+		}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return true
+			}
+			key, isString := tok.(string)
+			if !isString || !field(key) {
+				return false
+			}
+		}
+		_, _ = dec.Token() // the closing brace, or the head's end
+		return true
+	}
+	skip := func() bool {
+		depth := 0
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return true
+			}
+			switch tok {
+			case json.Delim('{'), json.Delim('['):
+				depth++
+			case json.Delim('}'), json.Delim(']'):
+				depth--
+			}
+			if depth <= 0 {
+				return true
+			}
+		}
+	}
+	ok = object(func(key string) bool {
+		switch key {
+		case "timestamp":
+			return str(codexSeenTimestamp, &record.Timestamp)
+		case "type":
+			return str(codexSeenType, &record.Type)
+		case "payload":
+			return object(func(key string) bool {
+				switch key {
+				case "type":
+					return str(codexSeenPayloadType, &record.Payload.Type)
+				case "role":
+					return str(codexSeenRole, &record.Payload.Role)
+				case "turn_id":
+					return str(codexSeenTurnID, &record.Payload.TurnID)
+				case "item":
+					return object(func(key string) bool {
+						if key == "type" {
+							return str(codexSeenItemType, &record.Payload.Item.Type)
+						}
+						return skip()
+					})
+				}
+				return skip()
+			})
+		}
+		return skip()
+	})
+	return record, seen, ok
 }
 
 // codexTurnStart is the newest turn start found in a rollout.
@@ -47,164 +364,49 @@ type codexTurnStart struct {
 	turnID string
 	at     time.Time // zero when the timestamp does not parse
 	offset int64     // where its line begins
-	line   []byte    // the line as read, without its newline
+	end    int64     // where its line ends, before the newline
 }
 
-// codexTurnStartMemo is the last newest-turn-start search of one rollout.
-// A rollout only grows, so the next search of the same file reads only the
-// bytes appended after scannedTo and keeps start when they hold no newer one.
-type codexTurnStartMemo struct {
-	path      string
-	file      os.FileInfo
-	scannedTo int64 // the whole lines of [0, scannedTo) were searched
-	start     codexTurnStart
-}
-
-// reusable reports whether the memo still describes the file: the same path
-// and inode, not shorter than what was searched, and the remembered start
-// line still in place.
-func (m *codexTurnStartMemo) reusable(r io.ReaderAt, path string, info os.FileInfo) bool {
-	if m == nil || m.file == nil || m.path != path || !os.SameFile(m.file, info) || info.Size() < m.scannedTo {
-		return false
-	}
-	got := make([]byte, len(m.start.line)+1)
-	if _, err := r.ReadAt(got, m.start.offset); err != nil {
-		return false
-	}
-	return got[len(got)-1] == '\n' && bytes.Equal(got[:len(got)-1], m.start.line)
-}
-
-func parseCodexTurnStartLine(line []byte) (codexTurnStart, bool) {
-	if !lineHasAny(line, codexTurnStartMarks) {
-		return codexTurnStart{}, false
-	}
-	var record codexRolloutRecord
-	if json.Unmarshal(bytes.TrimSpace(line), &record) != nil || !isCodexTurnStart(record) {
-		return codexTurnStart{}, false
-	}
-	at, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
-	return codexTurnStart{turnID: record.Payload.TurnID, at: at, line: bytes.Clone(line)}, true
-}
-
-// findCodexNewestTurnStart searches the lines of [from, to) newest first for
-// a turn start; from must begin a line. lineEnd is the offset just after the
-// last newline in the range (from when it has none).
-func findCodexNewestTurnStart(r io.ReaderAt, from, to int64) (start codexTurnStart, found bool, lineEnd int64, err error) {
-	lineEnd = -1
-	var carry []byte // the head of a line whose start is before the chunk being read
-	for end := to; end > from; {
-		begin := max(from, end-max(codexTurnReadChunkBytes, int64(len(carry))))
-		buf := make([]byte, int(end-begin), int(end-begin)+len(carry))
-		if _, err := r.ReadAt(buf, begin); err != nil {
-			return codexTurnStart{}, false, 0, err
+// findCodexNewestTurnStart searches the lines of [0, size) newest first for a
+// turn start.
+func findCodexNewestTurnStart(r io.ReaderAt, size int64) (start codexTurnStart, found bool, err error) {
+	head := make([]byte, codexRecordHeadBytes)
+	err = scanCodexLinesBackward(r, 0, size, codexTurnStartMarks, func(from, to int64, marked bool) (bool, error) {
+		if !marked {
+			return false, nil
 		}
-		buf = append(buf, carry...)
-		if lineEnd < 0 {
-			if nl := bytes.LastIndexByte(buf, '\n'); nl >= 0 {
-				lineEnd = begin + int64(nl) + 1
-			}
+		n := min(to-from, codexRecordHeadBytes)
+		if _, err := r.ReadAt(head[:n], from); err != nil {
+			return false, err
 		}
-		stop := len(buf)
-		for {
-			nl := bytes.LastIndexByte(buf[:stop], '\n')
-			if nl < 0 && begin > from {
-				break // the line goes on before this chunk
-			}
-			if start, ok := parseCodexTurnStartLine(buf[nl+1 : stop]); ok {
-				start.offset = begin + int64(nl+1)
-				return start, true, max(lineEnd, from), nil
-			}
-			if nl < 0 {
-				break
-			}
-			stop = nl
+		record, ok, err := decodeCodexRolloutLine(head[:n], to-from, from)
+		if err != nil || !ok || !isCodexTurnStart(record) {
+			return false, err
 		}
-		carry = buf[:stop]
-		end = begin
-	}
-	return codexTurnStart{}, false, max(lineEnd, from), nil
-}
-
-// newestCodexTurnStart finds the newest turn start in the open rollout f.
-// memo, when not nil, is an earlier search; it is used while it still
-// describes f and is replaced by this search.
-func newestCodexTurnStart(f io.ReaderAt, path string, info os.FileInfo, memo *codexTurnStartMemo) (codexTurnStart, bool, error) {
-	from := int64(0)
-	reuse := memo.reusable(f, path, info)
-	if reuse {
-		from = memo.scannedTo
-	}
-	start, found, lineEnd, err := findCodexNewestTurnStart(f, from, info.Size())
-	if err != nil {
-		return codexTurnStart{}, false, err
-	}
-	switch {
-	case found && start.offset+int64(len(start.line)) < lineEnd:
-		if memo != nil {
-			*memo = codexTurnStartMemo{path: path, file: info, scannedTo: lineEnd, start: start}
-		}
-	case found:
-		// The start is the last line and has no newline yet: the next
-		// search reads it again, from the memo as it stands.
-	case reuse:
-		start, found = memo.start, true
-		memo.scannedTo = lineEnd
-	}
-	return start, found, nil
+		// An unreadable timestamp is the zero time.
+		at, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
+		start, found = codexTurnStart{turnID: record.Payload.TurnID, at: at, offset: from, end: to}, true
+		return true, nil
+	})
+	return start, found, err
 }
 
 // openCodexNewestTurn opens the rollout at path and finds its newest turn
-// start. The caller closes f; size is the length both passes read up to.
-func openCodexNewestTurn(path string, memo *codexTurnStartMemo) (f *os.File, size int64, start codexTurnStart, found bool, err error) {
+// start. The caller closes f; size is the length every pass reads up to.
+func openCodexNewestTurn(path string) (f *os.File, size int64, start codexTurnStart, found bool, err error) {
 	f, err = os.Open(path) // #nosec G304 -- codexRolloutPath resolves one exact, non-symlink rollout
 	if err != nil {
 		return nil, 0, codexTurnStart{}, false, err
 	}
 	info, err := f.Stat()
 	if err == nil {
-		start, found, err = newestCodexTurnStart(f, path, info, memo)
+		start, found, err = findCodexNewestTurnStart(f, info.Size())
 	}
 	if err != nil {
-		_ = f.Close()
+		_ = f.Close() // the read already failed; its error is the one returned
 		return nil, 0, codexTurnStart{}, false, err
 	}
 	return f, info.Size(), start, found, nil
-}
-
-// forEachCodexRolloutLine offers the lines of [from, to) to visit in file
-// order until it reports it is done. A line is only valid during its call.
-func forEachCodexRolloutLine(r io.ReaderAt, from, to int64, visit func(line []byte) bool) error {
-	buf := make([]byte, codexTurnReadChunkBytes)
-	var pending []byte
-	for off := from; off < to; {
-		n := int(min(int64(len(buf)), to-off))
-		if _, err := r.ReadAt(buf[:n], off); err != nil {
-			return err
-		}
-		off += int64(n)
-		chunk := buf[:n]
-		for {
-			nl := bytes.IndexByte(chunk, '\n')
-			if nl < 0 {
-				pending = append(pending, chunk...)
-				break
-			}
-			line := chunk[:nl]
-			if len(pending) > 0 {
-				pending = append(pending, line...)
-				line = pending
-			}
-			if visit(line) {
-				return nil
-			}
-			pending = pending[:0]
-			chunk = chunk[nl+1:]
-		}
-	}
-	if len(pending) > 0 {
-		visit(pending)
-	}
-	return nil
 }
 
 // codexTurnTookInputAfter reports whether the turn start opened took up user
@@ -216,57 +418,61 @@ func forEachCodexRolloutLine(r io.ReaderAt, from, to int64, visit func(line []by
 func codexTurnTookInputAfter(r io.ReaderAt, start codexTurnStart, to int64, since time.Time) (bool, error) {
 	output, took := false, false
 	opened := map[string]bool{}
-	err := forEachCodexRolloutLine(r, min(to, start.offset+int64(len(start.line))), to, func(line []byte) bool {
-		if output && !lineHasAny(line, codexUserInputMarks) {
-			return false
+	err := scanCodexLinesForward(r, min(to, start.end), to, codexUserInputMarks, func(line codexRolloutLine) (bool, error) {
+		if output && !line.marked {
+			return false, nil
 		}
-		var record codexRolloutRecord
-		if json.Unmarshal(bytes.TrimSpace(line), &record) != nil {
-			return false
+		record, ok, err := line.record()
+		if err != nil || !ok {
+			return false, err
 		}
 		if codexModelOutput(record) {
 			output = true
-			return false
+			return false, nil
 		}
 		encoding := codexUserInputEncoding(record)
 		if encoding == "" || (record.Payload.TurnID != "" && record.Payload.TurnID != start.turnID) {
-			return false
+			return false, nil
 		}
 		if !output && !opened[encoding] {
 			opened[encoding] = true // the input that opened the turn
-			return false
+			return false, nil
 		}
 		// An unreadable timestamp is the zero time, so it never counts as later.
 		at, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
 		took = !at.Before(since)
-		return took
+		return took, nil
 	})
 	return took, err
 }
 
-// codexTurnEndAfter returns when the turn start opened ended: the time of its
-// newest end record (completion or abort) after start up to to, zero when it
-// has none yet or that time does not parse.
-func codexTurnEndAfter(r io.ReaderAt, start codexTurnStart, to int64) (time.Time, error) {
-	var end time.Time
-	err := forEachCodexRolloutLine(r, min(to, start.offset+int64(len(start.line))), to, func(line []byte) bool {
-		if !lineHasAny(line, codexTurnEndMarks) {
-			return false
+// codexTurnEndsAfter reads the end records (completion or abort) of the turn
+// start opened, after start up to to. newest is the time of the newest one,
+// zero when it does not parse; readable is the newest time that parses. Both
+// are zero when the turn has not ended.
+func codexTurnEndsAfter(r io.ReaderAt, start codexTurnStart, to int64) (newest, readable time.Time, err error) {
+	err = scanCodexLinesForward(r, min(to, start.end), to, codexTurnEndMarks, func(line codexRolloutLine) (bool, error) {
+		if !line.marked {
+			return false, nil
 		}
-		var record codexRolloutRecord
-		if json.Unmarshal(bytes.TrimSpace(line), &record) == nil && isCodexTurnEnd(record) &&
-			record.Payload.TurnID == start.turnID {
-			end, _ = time.Parse(time.RFC3339Nano, record.Timestamp)
+		record, ok, err := line.record()
+		if err != nil || !ok || !isCodexTurnEnd(record) || record.Payload.TurnID != start.turnID {
+			return false, err
 		}
-		return false
+		at, parseErr := time.Parse(time.RFC3339Nano, record.Timestamp)
+		newest = at // zero when it does not parse
+		if parseErr == nil {
+			readable = at
+		}
+		return false, nil
 	})
-	return end, err
+	return newest, readable, err
 }
 
 // codexRolloutNewestTurnID returns the newest turn start's turn id, or ""
 // when the whole rollout holds none.
-func codexRolloutNewestTurnID(path string, memo *codexTurnStartMemo) (string, error) {
-	f, _, start, found, err := openCodexNewestTurn(path, memo)
+func codexRolloutNewestTurnID(path string) (string, error) {
+	f, _, start, found, err := openCodexNewestTurn(path)
 	if err != nil {
 		return "", err
 	}
@@ -282,8 +488,8 @@ func codexRolloutNewestTurnID(path string, memo *codexTurnStartMemo) (string, er
 // input that opened it (issue #2836). Codex starts no turn for input sent
 // while a turn runs; the running turn records it as one more user input. A
 // newer turn, or no turn, reports false.
-func codexRolloutTurnTookInputSince(path string, memo *codexTurnStartMemo, turnID string, since time.Time) (bool, error) {
-	f, size, start, found, err := openCodexNewestTurn(path, memo)
+func codexRolloutTurnTookInputSince(path, turnID string, since time.Time) (bool, error) {
+	f, size, start, found, err := openCodexNewestTurn(path)
 	if err != nil {
 		return false, err
 	}
@@ -295,10 +501,10 @@ func codexRolloutTurnTookInputSince(path string, memo *codexTurnStartMemo, turnI
 }
 
 // codexRolloutTurnEndedBy reports whether turnID is the newest turn in the
-// rollout and its end is recorded at or before at. A newer turn start, a
-// missing or later end, or an unreadable end timestamp all report false.
-func codexRolloutTurnEndedBy(path string, memo *codexTurnStartMemo, turnID string, at time.Time) (bool, error) {
-	f, size, start, found, err := openCodexNewestTurn(path, memo)
+// rollout and its newest end with a readable time is at or before at. A newer
+// turn start, no end, or an end later than at reports false.
+func codexRolloutTurnEndedBy(path, turnID string, at time.Time) (bool, error) {
+	f, size, start, found, err := openCodexNewestTurn(path)
 	if err != nil {
 		return false, err
 	}
@@ -306,15 +512,16 @@ func codexRolloutTurnEndedBy(path string, memo *codexTurnStartMemo, turnID strin
 	if !found || start.turnID != turnID {
 		return false, nil
 	}
-	end, err := codexTurnEndAfter(f, start, size)
+	_, end, err := codexTurnEndsAfter(f, start, size)
 	return err == nil && !end.IsZero() && !end.After(at), err
 }
 
 // codexNewestTurnSpan returns the newest turn start in the rollout, its
-// start time and, once the turn has ended, its end time. turnID is "" when
-// the rollout holds no turn start; a time that does not parse is zero.
-func codexNewestTurnSpan(path string, memo *codexTurnStartMemo) (turnID string, start, end time.Time, err error) {
-	f, size, newest, found, err := openCodexNewestTurn(path, memo)
+// start time and, once the turn has ended, the time of its newest end record.
+// turnID is "" when the rollout holds no turn start; a time that does not
+// parse is zero, so a newest end with an unreadable time reads as not ended.
+func codexNewestTurnSpan(path string) (turnID string, start, end time.Time, err error) {
+	f, size, newest, found, err := openCodexNewestTurn(path)
 	if err != nil {
 		return "", time.Time{}, time.Time{}, err
 	}
@@ -322,24 +529,9 @@ func codexNewestTurnSpan(path string, memo *codexTurnStartMemo) (turnID string, 
 	if !found {
 		return "", time.Time{}, time.Time{}, nil
 	}
-	end, err = codexTurnEndAfter(f, newest, size)
+	end, _, err = codexTurnEndsAfter(f, newest, size)
 	if err != nil {
 		return "", time.Time{}, time.Time{}, err
 	}
 	return newest.turnID, newest.at, end, nil
-}
-
-// codexTurnMemo returns a copy of the instance's turn-start memo for one
-// read; keepCodexTurnMemo stores it back after a read that succeeded.
-func (i *Instance) codexTurnMemo() *codexTurnStartMemo {
-	i.mu.RLock()
-	memo := i.codexTurnStart
-	i.mu.RUnlock()
-	return &memo
-}
-
-func (i *Instance) keepCodexTurnMemo(memo *codexTurnStartMemo) {
-	i.mu.Lock()
-	i.codexTurnStart = *memo
-	i.mu.Unlock()
 }

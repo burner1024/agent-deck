@@ -615,7 +615,7 @@ func (i *Instance) applyTerminatedPaneStatus() {
 // earliest input of each encoding in the turn is its opening input. Only
 // record types, turn ids and timestamps are read. A newer turn reports false.
 func codexTurnTookInputSinceFromRollout(path, turnID string, since time.Time) (bool, error) {
-	return codexRolloutTurnTookInputSince(path, nil, turnID, since)
+	return codexRolloutTurnTookInputSince(path, turnID, since)
 }
 
 // Moved from migrate.go: reachable only from tests.

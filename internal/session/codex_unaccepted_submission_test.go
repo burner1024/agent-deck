@@ -58,11 +58,11 @@ func unacceptedEvidence(path string, now time.Time) CodexSubmissionEvidence {
 	return CodexSubmissionEvidence{
 		TookInputSince: func(generation string, since time.Time) (bool, error) {
 			turnID := strings.TrimPrefix(generation, "thread-unaccepted:")
-			return codexRolloutTurnTookInputSince(path, nil, turnID, since)
+			return codexRolloutTurnTookInputSince(path, turnID, since)
 		},
 		TurnEndedBy: func(generation string, at time.Time) (bool, error) {
 			turnID := strings.TrimPrefix(generation, "thread-unaccepted:")
-			return codexRolloutTurnEndedBy(path, nil, turnID, at)
+			return codexRolloutTurnEndedBy(path, turnID, at)
 		},
 		UnacceptedAfter: unacceptedQuietWindow,
 		Now:             now,
@@ -245,10 +245,15 @@ func TestCodexTurnEndedByFromRollout(t *testing.T) {
 			issue2836TurnStart("turn-prior", unacceptedTurnStart),
 			`{"timestamp":"later","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-prior"}}`,
 		}},
+		{name: "a later end with an unreadable timestamp keeps the readable one", at: unacceptedMarkerAt, want: true, lines: []string{
+			issue2836TurnStart("turn-prior", unacceptedTurnStart),
+			unacceptedTurnEndRecord("task_complete", "turn-prior", unacceptedTurnEnd),
+			`{"timestamp":"later","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-prior"}}`,
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := codexRolloutTurnEndedBy(writeUnacceptedRollout(t, tc.lines...), nil, "turn-prior", tc.at)
+			got, err := codexRolloutTurnEndedBy(writeUnacceptedRollout(t, tc.lines...), "turn-prior", tc.at)
 			if err != nil || got != tc.want {
 				t.Fatalf("ended = %v, err = %v; want %v", got, err, tc.want)
 			}
