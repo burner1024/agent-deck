@@ -134,8 +134,8 @@ func (i *Instance) codexPaneHoldsThread(id string) bool {
 // a row already bound to the new thread never moves back to the left one the
 // pane still holds open. Any other evidence (no other thread, more than one,
 // an incomplete probe, an unverified or older rollout, a bound turn still
-// running or unknowable) returns "".
-func (i *Instance) CodexSuccessorThread(maxScanBytes int64) (id string, pending bool) {
+// running or with no turn start) returns "".
+func (i *Instance) CodexSuccessorThread() (id string, pending bool) {
 	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
 		return "", false
 	}
@@ -160,7 +160,7 @@ func (i *Instance) CodexSuccessorThread(maxScanBytes int64) (id string, pending 
 	if successor == "" {
 		return "", false
 	}
-	boundIdleSince, idle := i.codexBoundIdleSince(maxScanBytes)
+	boundIdleSince, idle := i.codexBoundIdleSince()
 	if !idle {
 		return "", false
 	}
@@ -178,7 +178,7 @@ func (i *Instance) CodexSuccessorThread(maxScanBytes int64) (id string, pending 
 	if err != nil {
 		return "", false
 	}
-	turnID, startedAt, _, err := codexNewestTurnSpan(path, maxScanBytes)
+	turnID, startedAt, _, err := codexNewestTurnSpan(path, nil)
 	if err != nil || turnID == "" || startedAt.IsZero() || !startedAt.After(boundIdleSince) {
 		return "", false
 	}

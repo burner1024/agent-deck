@@ -58,11 +58,11 @@ func unacceptedEvidence(path string, now time.Time) CodexSubmissionEvidence {
 	return CodexSubmissionEvidence{
 		TookInputSince: func(generation string, since time.Time) (bool, error) {
 			turnID := strings.TrimPrefix(generation, "thread-unaccepted:")
-			return codexTurnTookInputSinceFromRolloutWithin(path, turnID, since, codexTurnGenerationScanMaxBytes)
+			return codexRolloutTurnTookInputSince(path, nil, turnID, since)
 		},
 		TurnEndedBy: func(generation string, at time.Time) (bool, error) {
 			turnID := strings.TrimPrefix(generation, "thread-unaccepted:")
-			return codexTurnEndedByFromRolloutWithin(path, turnID, at, codexTurnGenerationScanMaxBytes)
+			return codexRolloutTurnEndedBy(path, nil, turnID, at)
 		},
 		UnacceptedAfter: unacceptedQuietWindow,
 		Now:             now,
@@ -248,8 +248,7 @@ func TestCodexTurnEndedByFromRollout(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := codexTurnEndedByFromRolloutWithin(writeUnacceptedRollout(t, tc.lines...), "turn-prior", tc.at,
-				codexTurnGenerationScanMaxBytes)
+			got, err := codexRolloutTurnEndedBy(writeUnacceptedRollout(t, tc.lines...), nil, "turn-prior", tc.at)
 			if err != nil || got != tc.want {
 				t.Fatalf("ended = %v, err = %v; want %v", got, err, tc.want)
 			}

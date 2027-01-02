@@ -108,9 +108,9 @@ func (m *CodexSubmissionMarker) updatePhase(phase string, now time.Time) error {
 	return nil
 }
 
-// ErrCodexGenerationUndeterminable reports that the newest turn start in the
-// exact rollout could not be located, so the persisted marker can neither be
-// confirmed nor cleared. It is deliberately distinct from an invalid marker:
+// ErrCodexGenerationUndeterminable reports that the exact rollout holds no turn
+// start although the marker recorded one, so the persisted marker can neither
+// be confirmed nor cleared. It is deliberately distinct from an invalid marker:
 // the marker is intact and the failure belongs to the rollout read, and a
 // caller must never present it as evidence that the marker is corrupt.
 var ErrCodexGenerationUndeterminable = errors.New("current Codex turn generation is not determinable")
@@ -124,11 +124,13 @@ var ErrCodexGenerationUndeterminable = errors.New("current Codex turn generation
 // remains unknowable and all later sends fail closed.
 //
 // currentGeneration is the instance's current accepted-turn generation, or ""
-// when the newest turn start was not found within the caller's backward-scan
-// budget. A marker that recorded a generation while the rollout can no longer
-// produce one is NOT a corrupt marker (every persisted marker is validated, and
-// its own generation still parses); it is an unreadable rollout, and reporting
-// it as an invalid generation sent operators looking at the wrong artefact.
+// when the rollout holds no turn start. A marker that recorded a generation
+// while the rollout can no longer produce one is NOT a corrupt marker (every
+// persisted marker is validated, and its own generation still parses): the
+// rollout it was fenced on has lost that turn (replaced or truncated), and
+// reporting it as an invalid generation sent operators looking at the wrong
+// artefact. Nothing can then show whether the attempt was delivered, so it
+// stays refused until an operator removes the marker.
 func ReconcileCodexSubmissionMarker(
 	instanceID, codexSessionID, currentGeneration string,
 	tookInputSince func(generation string, since time.Time) (bool, error),
@@ -200,8 +202,8 @@ func ReconcileCodexSubmissionMarkerWith(
 			return "", pathErr
 		}
 		return "", fmt.Errorf(
-			"%w: the rollout's newest turn start is beyond the backward scan window, so submission %s at %s can be neither confirmed nor cleared; the marker and its own generation are intact, nothing was typed, and a second send stays refused",
-			ErrCodexGenerationUndeterminable, marker.AttemptID, path,
+			"%w: the rollout holds no turn start, though submission %s at %s was fenced on turn %s, so it can be neither confirmed nor cleared; the marker and its own generation are intact, nothing was typed, and a second send stays refused; inspect the exact Codex rollout and target pane, then manually remove this marker only if no turn was submitted",
+			ErrCodexGenerationUndeterminable, marker.AttemptID, path, marker.PriorTurnGeneration,
 		)
 	}
 	if currentGeneration == marker.PriorTurnGeneration {

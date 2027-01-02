@@ -296,7 +296,7 @@ func TestCodexOutputCarriesExactTurnForRepeatedReply(t *testing.T) {
 	}
 }
 
-func TestLatestCodexTurnGenerationScansBoundedTail(t *testing.T) {
+func TestLatestCodexTurnGenerationScansWholeRollout(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	writeRollout := func(t *testing.T, sessionID, content string) *Instance {
@@ -333,9 +333,9 @@ func TestLatestCodexTurnGenerationScansBoundedTail(t *testing.T) {
 		}
 	})
 
-	t.Run("start exactly at byte boundary remains visible", func(t *testing.T) {
+	t.Run("start exactly at a read chunk boundary remains visible", func(t *testing.T) {
 		start := `{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-boundary"}}` + "\n"
-		padding := strings.Repeat(" ", int(codexTurnGenerationScanMaxBytes)-len(start))
+		padding := strings.Repeat(" ", int(codexTurnReadChunkBytes)-len(start))
 		inst := writeRollout(t, "thread-boundary", "outside\n"+start+padding)
 		generation, err := inst.LatestCodexTurnGeneration()
 		if err != nil {
@@ -346,18 +346,26 @@ func TestLatestCodexTurnGenerationScansBoundedTail(t *testing.T) {
 		}
 	})
 
-	t.Run("start beyond byte boundary fails closed", func(t *testing.T) {
+	t.Run("newest start far from EOF is still the newest", func(t *testing.T) {
 		starts := strings.Join([]string{
 			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-stale"}}`,
 			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-outside"}}`,
 		}, "\n") + "\n"
-		inst := writeRollout(t, "thread-outside", starts+strings.Repeat(" ", int(codexTurnGenerationScanMaxBytes)+1))
+		inst := writeRollout(t, "thread-outside", starts+strings.Repeat(" ", 9<<20))
 		generation, err := inst.LatestCodexTurnGeneration()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if generation != "" {
-			t.Fatalf("generation = %q, want no stale generation beyond scan bound", generation)
+		if generation != "thread-outside:turn-outside" {
+			t.Fatalf("generation = %q, want the newest start however far back", generation)
+		}
+	})
+
+	t.Run("no turn start in the whole rollout reads as no turn", func(t *testing.T) {
+		inst := writeRollout(t, "thread-none", strings.Repeat(`{"type":"event_msg","payload":{"type":"agent_message"}}`+"\n", 3)+strings.Repeat(" ", 3<<20))
+		generation, err := inst.LatestCodexTurnGeneration()
+		if err != nil || generation != "" {
+			t.Fatalf("generation = %q, err = %v; want \"\"", generation, err)
 		}
 	})
 }

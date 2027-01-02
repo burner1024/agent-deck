@@ -229,12 +229,12 @@ func TestCodexAcceptanceWhenReadyNoWaitAcquiresOnce(t *testing.T) {
 	}
 }
 
-// The readiness baseline and the fence must read the turn generation with the
-// same budget. A turn that has been emitting output for a long time pushes its
-// own turn start past the 8 MiB default ceiling; the default reader then gave
-// a "" baseline while the 64 MiB fence read the real turn, so every pass
-// looked like a turn that began after the baseline and an idle target refused
-// the send at the deadline.
+// The readiness baseline and the fence must read the same turn. A turn that
+// has been emitting output for a long time pushes its own turn start far from
+// EOF; when the baseline read an 8 MiB window and the fence 64 MiB, the
+// baseline was "" while the fence read the real turn, so every pass looked
+// like a turn that began after the baseline and an idle target refused the
+// send at the deadline.
 func TestCodexSendBaselineReadsPastTheDefaultCeiling(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -255,9 +255,6 @@ func TestCodexSendBaselineReadsPastTheDefaultCeiling(t *testing.T) {
 	}
 
 	inst := &session.Instance{ID: "long-turn-baseline", Tool: "codex", CodexSessionID: thread}
-	if narrow, err := inst.LatestCodexTurnGeneration(); err != nil || narrow != "" {
-		t.Fatalf("fixture: default reader got %q, %v; want \"\" (turn start beyond 8 MiB)", narrow, err)
-	}
 
 	waits := 0
 	guard, readyErr, guardErr := acquireCodexAcceptanceForSend(inst, time.Now().Add(2*time.Second), time.Second,
@@ -275,10 +272,9 @@ func TestCodexSendBaselineReadsPastTheDefaultCeiling(t *testing.T) {
 
 // A send that finds an earlier attempt's marker on the same running turn may
 // clear it only when that turn took up input after the attempt began. The
-// fence reads the turn with the 64 MiB acceptance budget, so the input check
-// must too: with the 8 MiB default it never reached a turn start 10 MiB back,
-// reported no input, and kept refusing every later send until an operator
-// removed the marker.
+// input check must reach the turn start the fence read: an 8 MiB window never
+// reached one 10 MiB back, reported no input, and kept refusing every later
+// send until an operator removed the marker.
 func TestCodexSendReconcileReadsRunningTurnInputPastTheDefaultCeiling(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -308,9 +304,6 @@ func TestCodexSendReconcileReadsRunningTurnInputPastTheDefaultCeiling(t *testing
 
 	inst := &session.Instance{ID: "long-turn-reconcile", Tool: "codex", CodexSessionID: thread}
 	generation := thread + ":turn-long"
-	if took, err := inst.CodexTurnTookInputSince(generation, createdAt); err != nil || took {
-		t.Fatalf("fixture: default-budget check got %v, %v; want false (turn start beyond 8 MiB)", took, err)
-	}
 	marker, err := session.PrepareCodexSubmissionMarker(inst.ID, thread, generation, createdAt)
 	if err != nil {
 		t.Fatal(err)
@@ -369,9 +362,9 @@ func TestCodexSendReconcileStillRefusesWithoutLaterInputPastTheDefaultCeiling(t 
 	}
 }
 
-// The receipt poll rereads the rollout only when it changed. Each read can
-// scan up to 64 MiB backward when the newest turn start is far from EOF, and
-// the poll used to repeat it every 50 ms for 2 s on an unchanged file.
+// The receipt poll rereads the rollout only when it changed. Each read
+// searches back to the newest turn start, which can be far from EOF, and the
+// poll used to repeat it every 50 ms for 2 s on an unchanged file.
 func TestCodexAcceptedTurnPollSkipsUnchangedRollout(t *testing.T) {
 	fence := codexAcceptanceFence{codexSessionID: "thread-poll", priorTurnGeneration: "thread-poll:t1", available: true}
 	inst := &session.Instance{ID: "poll", Tool: "codex", CodexSessionID: "thread-poll"}
