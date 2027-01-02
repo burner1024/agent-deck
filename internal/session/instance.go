@@ -399,6 +399,9 @@ type Instance struct {
 	// codexTurnEnd memoises the last read of the rollout's final turn event
 	// for the Codex idle-at-empty-prompt substate (#3483). Guarded by i.mu.
 	codexTurnEnd codexTurnEndMemo
+	// codexTurnStart memoises the last search of a rollout for its newest
+	// turn start (codex_turn_start.go). Guarded by i.mu.
+	codexTurnStart codexTurnStartMemo
 	// pendingCodexRestartWarning is consumed by UI/CLI after Restart() succeeds.
 	// It is intentionally transient and never persisted.
 	pendingCodexRestartWarning string `json:"-"`
@@ -3601,15 +3604,6 @@ func (i *Instance) HasUpdated() bool {
 
 	return updated
 }
-
-// Codex generation discovery expands backward by bytes rather than limiting
-// the number of records emitted after a turn starts. Most starts resolve from
-// the first small read; the maximum prevents an unresolved submission from
-// causing an unbounded historical read.
-const (
-	codexTurnGenerationInitialScanBytes = int64(64 << 10)
-	codexTurnGenerationScanMaxBytes     = int64(8 << 20)
-)
 
 // Exists checks if the tmux session still exists
 func (i *Instance) Exists() bool {

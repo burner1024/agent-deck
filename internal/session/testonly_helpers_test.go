@@ -609,7 +609,7 @@ func (i *Instance) applyTerminatedPaneStatus() {
 // Moved from instance_transcript.go: reachable only from tests.
 
 func latestCodexTurnIDFromRollout(path string) (string, error) {
-	return latestCodexTurnIDFromRolloutWithin(path, codexTurnGenerationScanMaxBytes)
+	return codexRolloutNewestTurnID(path, nil)
 }
 
 // codexTurnTookInputSinceFromRollout reports whether turnID is the newest turn
@@ -617,10 +617,9 @@ func latestCodexTurnIDFromRollout(path string) (string, error) {
 // the input that opened it (issue #2836). Codex starts no turn for input sent
 // while a turn runs; the running turn records it as one more user input. The
 // earliest input of each encoding in the turn is its opening input. Only
-// record types, turn ids and timestamps are read. A turn start beyond the
-// scan window, or a newer turn, reports false.
+// record types, turn ids and timestamps are read. A newer turn reports false.
 func codexTurnTookInputSinceFromRollout(path, turnID string, since time.Time) (bool, error) {
-	return codexTurnTookInputSinceFromRolloutWithin(path, turnID, since, codexTurnGenerationScanMaxBytes)
+	return codexRolloutTurnTookInputSince(path, nil, turnID, since)
 }
 
 // Moved from migrate.go: reachable only from tests.

@@ -135,7 +135,7 @@ func hydrateLegacyCodexIdentity(
 	live := inst.LiveCodexUserThreadID()
 	successor, successorPending := false, false
 	if stored != "" && live == "" {
-		live, successorPending = inst.CodexSuccessorThread(codexAcceptanceGenerationScanBytes)
+		live, successorPending = inst.CodexSuccessorThread()
 		successor = live != ""
 	}
 	if stored != "" && (live == "" || live == stored) {
@@ -363,8 +363,8 @@ func acquireCodexAcceptanceWhenReady(
 
 // acquireCodexAcceptanceForSend is acquireCodexAcceptanceWhenReady wired to
 // one instance. The readiness baseline must come from the same reader as the
-// fence (codexAcceptanceGeneration): with the 8 MiB default reader, a turn
-// start between 8 and 64 MiB from EOF read as "" for the baseline but as the
+// fence (codexAcceptanceGeneration): when the two read different byte
+// windows, a turn start between them read as "" for the baseline but as the
 // real turn for the fence, so every pass looked like a turn that began after
 // the baseline and the send was refused at the deadline.
 func acquireCodexAcceptanceForSend(
@@ -379,43 +379,18 @@ func acquireCodexAcceptanceForSend(
 	)
 }
 
-// codexAcceptanceGenerationScanBytes is the backward budget the acceptance
-// path allows when it locates the newest turn start in a rollout.
-//
-// The general lookup stops at codexTurnGenerationScanMaxBytes (8 MiB), which is
-// ample for an idle thread whose last turn start is a few records from EOF. A
-// turn that has been emitting output for a long time is different: measured
-// 2026-11-12 on a coordinator session whose single turn had been running for
-// ~55 minutes in a 293 MiB rollout, its OWN turn_started record was 9,437,184
-// bytes from EOF — past the 8 MiB ceiling — so the general lookup reported "no
-// turn", the acceptance fence validated that as an invalid generation, and
-// every send was refused as "invalid Codex submission marker turn generation"
-// while the persisted marker was in fact intact. 64 MiB covers a multi-hour
-// turn on a large rollout and stays a finite read.
-const codexAcceptanceGenerationScanBytes = int64(64 << 20)
-
 // codexAcceptanceGeneration reads the instance's current accepted-turn
-// generation with the acceptance path's wider backward budget. Every
-// acceptance decision (the fence, the fence re-validation and the turn-advanced
-// probe) must use this one reader, so the three cannot disagree about which
-// turn is newest.
+// generation. Every acceptance decision (the fence, the fence re-validation,
+// the turn-advanced probe and the readiness baseline) must use this one
+// reader, so they cannot disagree about which turn is newest. It reads the
+// whole rollout: a byte window of the tail read "" once a long turn pushed its
+// own start beyond it (one lay past 64 MiB back in an 88 MB rollout), and
+// the submission marker then refused every later send.
 func codexAcceptanceGeneration(inst *session.Instance) (string, error) {
 	if inst == nil {
 		return "", fmt.Errorf("no Codex instance")
 	}
-	return inst.LatestCodexTurnGenerationWithBudget(codexAcceptanceGenerationScanBytes)
-}
-
-// codexAcceptanceTookInputSince is the running-turn input check the
-// acceptance path hands to ReconcileCodexSubmissionMarker. It scans with the
-// same budget as codexAcceptanceGeneration: the fence can name a running turn
-// whose start is beyond the 8 MiB default ceiling, and the default-budget
-// check then never reaches that start, reports no input, and keeps refusing
-// the send until an operator removes the marker by hand.
-func codexAcceptanceTookInputSince(inst *session.Instance) func(string, time.Time) (bool, error) {
-	return func(generation string, since time.Time) (bool, error) {
-		return inst.CodexTurnTookInputSinceWithBudget(generation, since, codexAcceptanceGenerationScanBytes)
-	}
+	return inst.LatestCodexTurnGeneration()
 }
 
 // codexUnacceptedSubmissionAfter is how long a submitted attempt may go with
@@ -426,14 +401,12 @@ func codexAcceptanceTookInputSince(inst *session.Instance) func(string, time.Tim
 const codexUnacceptedSubmissionAfter = sessionSendDefaultTimeout
 
 // codexAcceptanceEvidence is the rollout evidence the acceptance path and
-// conditional archive hand to ReconcileCodexSubmissionMarkerWith, read with
-// the acceptance budget throughout.
+// conditional archive hand to ReconcileCodexSubmissionMarkerWith, read from
+// the whole rollout like codexAcceptanceGeneration.
 func codexAcceptanceEvidence(inst *session.Instance) session.CodexSubmissionEvidence {
 	return session.CodexSubmissionEvidence{
-		TookInputSince: codexAcceptanceTookInputSince(inst),
-		TurnEndedBy: func(generation string, at time.Time) (bool, error) {
-			return inst.CodexTurnEndedByWithBudget(generation, at, codexAcceptanceGenerationScanBytes)
-		},
+		TookInputSince:  inst.CodexTurnTookInputSince,
+		TurnEndedBy:     inst.CodexTurnEndedBy,
 		UnacceptedAfter: codexUnacceptedSubmissionAfter,
 	}
 }
@@ -567,14 +540,14 @@ func waitForAcceptedCodexTurn(
 }
 
 // pollAcceptedCodexTurn polls generation until it names a turn newer than the
-// fence or codexAcceptedTurnPollTimeout passes. A rollout whose newest turn
-// start is far back costs a wide backward scan (up to
-// codexAcceptanceGenerationScanBytes) on every read, so a poll is skipped
-// while rolloutVersion (path, size and mtime of the append-only rollout) is
-// unchanged since the last read: the newest turn start cannot have moved. The
-// version is taken before the read, so a write racing the read only changes
-// the next version and forces one more read; it never hides a new turn. An
-// unavailable version ("") or a failed read always reads again.
+// fence or codexAcceptedTurnPollTimeout passes. A read searches the rollout
+// back to its newest turn start (memoised, but still a stat and a read), so a
+// poll is skipped while rolloutVersion (path, size and mtime of the
+// append-only rollout) is unchanged since the last read: the newest turn start
+// cannot have moved. The version is taken before the read, so a write racing
+// the read only changes the next version and forces one more read; it never
+// hides a new turn. An unavailable version ("") or a failed read always reads
+// again.
 func pollAcceptedCodexTurn(
 	inst *session.Instance,
 	delivery string,

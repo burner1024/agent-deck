@@ -174,6 +174,20 @@ must resolve `turn-long`.
 - a fresh-thread marker (no recorded generation) keeps its own "manually remove"
   refusal.
 
+### Later: no window at all
+
+The 64 MiB budget only moved the limit. A worker's turn ran on through three
+compactions to an 88 MB, 9066-line rollout, its start fell beyond 64 MiB, and
+the marker refused every send again (`ErrCodexGenerationUndeterminable`).
+The turn readers (`internal/session/codex_turn_start.go`) now read the whole
+rollout: a backward search for the newest turn start that parses only lines
+naming a turn start, memoised per instance so a repeat reads only what was
+appended, then a forward pass from that start for the input and end
+questions that parses only lines that can answer them. `""` now means the
+rollout holds no turn start at all; a marker fenced on a turn such a rollout
+no longer holds stays refused for an operator. Test:
+`TestCodexMarkerClearsWhenTheRunningTurnStartIsFarBehind`.
+
 ## Verification used here
 
 ```
