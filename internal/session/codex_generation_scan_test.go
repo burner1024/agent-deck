@@ -2,6 +2,8 @@ package session
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -216,22 +218,134 @@ func TestCodexTurnReadersBoundMemoryOnOversizedRecords(t *testing.T) {
 	measure("turn end", func() (bool, error) { return inst.CodexTurnEndedBy(generation, ended) })
 }
 
-// A record longer than the decoded head whose turn id lies beyond that head
-// is an error, never a turn start skipped for an older one.
-func TestCodexOversizedTurnStartWithoutItsTurnIDFailsClosed(t *testing.T) {
-	const thread = "thread-hidden-turn"
+// A record longer than one parsed whole is read to its end: a turn id after a
+// large field still names the turn.
+func TestCodexOversizedTurnStartWithItsTurnIDAfterALargeField(t *testing.T) {
+	const thread = "thread-late-turn-id"
 	path := codexScanTestRollout(t, thread)
 	content := scanTestTurnStart("turn-old") + "\n" +
 		`{"timestamp":"2026-12-30T09:00:00.000Z","type":"event_msg","payload":{"type":"task_started","blob":"` +
-		strings.Repeat("b", int(codexRecordHeadBytes)+1) + `","turn_id":"turn-hidden"}}` + "\n"
+		strings.Repeat("b", int(codexRecordHeadBytes)+1) + `","turn_id":"turn-late"}}` + "\n"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inst := &Instance{ID: "instance-hidden-turn", Tool: "codex", CodexSessionID: thread}
-	got, err := inst.LatestCodexTurnGeneration()
-	if err == nil || !strings.Contains(err.Error(), "turn id") {
-		t.Fatalf("generation = %q, err = %v; want an error naming the turn id", got, err)
+	inst := &Instance{ID: "instance-late-turn-id", Tool: "codex", CodexSessionID: thread}
+	if got, err := inst.LatestCodexTurnGeneration(); err != nil || got != thread+":turn-late" {
+		t.Fatalf("generation = %q, err = %v; want turn-late", got, err)
 	}
+}
+
+// A marker stays while the input that would clear it is still being
+// appended (or its writer died): an incomplete record over 1 MiB is no
+// evidence. Once the record is complete, the marker clears.
+func TestCodexMarkerStaysWhileTheTakenInputIsIncomplete(t *testing.T) {
+	isolateCodexSubmissionMarkers(t)
+	const thread = "thread-incomplete-input"
+	path := codexScanTestRollout(t, thread)
+	start := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	markerAt := start.Add(time.Minute)
+	head := strings.Join([]string{
+		issue2836TurnStart("turn-inc", start),
+		issue2836UserItem("", start.Add(time.Second)),
+		`{"timestamp":"` + issue2836Stamp(start.Add(2*time.Second)) + `","type":"response_item","payload":{"type":"reasoning"}}`,
+	}, "\n") + "\n"
+	partial := `{"timestamp":"` + issue2836Stamp(markerAt.Add(time.Second)) +
+		`","type":"event_msg","payload":{"type":"user_message","message":"` + strings.Repeat("p", 2<<20)
+	if err := os.WriteFile(path, []byte(head+partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst := &Instance{ID: "instance-incomplete-input", Tool: "codex", CodexSessionID: thread}
+	generation := thread + ":turn-inc"
+	if got, err := inst.LatestCodexTurnGeneration(); err != nil || got != generation {
+		t.Fatalf("generation = %q, %v", got, err)
+	}
+	marker, err := PrepareCodexSubmissionMarker(inst.ID, thread, generation, markerAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := marker.MarkSubmitted(markerAt); err != nil {
+		t.Fatal(err)
+	}
+	markerPath, err := codexSubmissionMarkerPath(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := CodexSubmissionEvidence{TookInputSince: inst.CodexTurnTookInputSince}
+
+	accepted, err := ReconcileCodexSubmissionMarkerWith(inst.ID, thread, generation, evidence)
+	if err == nil || !strings.Contains(err.Error(), "manually remove") {
+		t.Fatalf("incomplete input: accepted = %q, err = %v; want the refusal", accepted, err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("incomplete input: marker gone: %v", err)
+	}
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`"}}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, err := ReconcileCodexSubmissionMarkerWith(inst.ID, thread, generation, evidence); err != nil || accepted != generation {
+		t.Fatalf("completed input: accepted = %q, err = %v; want %q", accepted, err, generation)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("completed input: marker still there: %v", err)
+	}
+}
+
+// codexScanFields is what the turn readers read of a record.
+func codexScanFields(r codexRolloutRecord) [6]string {
+	return [6]string{r.Timestamp, r.Type, r.Payload.Type, r.Payload.Role, r.Payload.TurnID, r.Payload.Item.Type}
+}
+
+// The streaming scanner reads a line as json.Unmarshal does, with the
+// line's outer ASCII white space trimmed; it only adds the bound on a kept
+// field's length.
+func FuzzCodexRecordScanner(f *testing.F) {
+	for _, seed := range []string{
+		`{"timestamp":"2026-12-30T09:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"text":"a\"b\\c\u00e9"}]},"turn_id":"t"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[1,-0.5e+3,true,false,null,{}]}}`,
+		`{"TYPE":"event_msg","Payload":{"Turn_ID":"t","type":"task_complete","last_agent_message":null}}`,
+		`{"t\u0079pe":"event_msg","payload":{"type":"turn_\u0073tarted","turn_id":"\u0074"}}`,
+		`{"type":"a","type":"b","payload":{"type":"x"},"payload":{"role":"r"},"payload":null}`,
+		`{"type":null,"payload":{"item":null,"turn_id":null}}`,
+		" \v{\"type\":\"x\"}\f ",
+		`null`, ``, `[]`, `"s"`, `1`, `true`, `{}`, `{"a":[]}`, `{"a":[1,]}`, `{"a":1,}`, `{,}`, `{"a"}`,
+		`{"type":5}`, `{"type":{}}`, `{"payload":"x"}`, `{"payload":[]}`, `{"payload":{"item":1}}`,
+		`{"payload":{"last_agent_message":1}}`, `{"payload":{"item":{"type":[]}}}`, `{"x":{"type":5}}`,
+		`{"a":01}`, `{"a":1.}`, `{"a":1e}`, `{"a":-}`, `{"a":.5}`, `{"a":1.5E-7}`, `{"a":-0}`,
+		`{"a":"\x"}`, `{"a":"\u12g4"}`, "{\"a\":\"\x01\"}", "{\"a\":\"\xff\"}", `{"type":"\ud800"}`,
+		`{"type":"x"} {}`, `{"type":"x"`, `{"type":"x`, `{"a":nul}`, `{"a":nulll}`, `{"a":truex}`,
+		strings.Repeat("[", 10001) + strings.Repeat("]", 10001),
+		`{"a":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `}`,
+		`{"a":` + strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + `}`,
+		`{"type":"` + strings.Repeat("x", codexFieldValueMaxBytes) + `"}`,
+		`{"turn_id":"top level, not the payload's"}`,
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		var want codexRolloutRecord
+		wantOK := json.Unmarshal(bytes.Trim([]byte(line), " \t\n\v\f\r"), &want) == nil
+		got, ok, err := scanCodexRecord(strings.NewReader(line), 0, int64(len(line)))
+		if err != nil {
+			// Only a record json.Unmarshal accepts can have a kept field
+			// over the bound.
+			if !wantOK {
+				t.Fatalf("scanner error %v for %q, which json.Unmarshal refuses", err, line)
+			}
+			return
+		}
+		if ok != wantOK || (ok && codexScanFields(got) != codexScanFields(want)) {
+			t.Fatalf("scanner %v %q, json.Unmarshal %v %q, for %q", ok, codexScanFields(got), wantOK, codexScanFields(want), line)
+		}
+	})
 }
 
 // A turn whose start is far behind is read as ended once its end is appended.
