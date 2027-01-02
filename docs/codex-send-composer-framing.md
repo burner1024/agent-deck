@@ -184,9 +184,10 @@ rollout: a backward search for the newest turn start that parses only lines
 naming a turn start, then a forward pass from that start for the input and
 end questions that parses only lines that can answer them. Nothing is
 remembered between reads, so a rollout rewritten in place cannot hide a newer
-turn. Lines are found with a 1 MiB buffer; a line longer than 1 MiB is decoded
-from its first 1 MiB, and one whose head ends before a field its kind needs is
-an error, never a guess. `""` now means the
+turn. Lines are found with a 1 MiB buffer; a line longer than 1 MiB is read
+by a streaming scanner that checks its whole JSON syntax and keeps only the
+record's fields, so an incomplete record is no evidence and a field after a
+large one is still read. `""` now means the
 rollout holds no turn start at all; a marker fenced on a turn such a rollout
 no longer holds stays refused for an operator. Test:
 `TestCodexMarkerClearsWhenTheRunningTurnStartIsFarBehind`.

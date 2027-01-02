@@ -25,6 +25,17 @@ func issue2836UserItem(turnID string, at time.Time) string {
 	return `{"timestamp":"` + issue2836Stamp(at) + `","type":"event_msg","payload":{"type":"item_completed",` + turn + `"item":{"type":"UserMessage","id":"item"}}}`
 }
 
+// issue2836LongUserItem is issue2836UserItem with a text longer than a
+// record parsed whole, and its turn id (if any) after that text.
+func issue2836LongUserItem(turnID string, at time.Time) string {
+	turn := ""
+	if turnID != "" {
+		turn = `,"turn_id":"` + turnID + `"`
+	}
+	return `{"timestamp":"` + issue2836Stamp(at) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item","content":[{"type":"text","text":"` +
+		strings.Repeat("t", 2<<20) + `"}]}` + turn + `}}`
+}
+
 func issue2836UserEvent(at time.Time) string {
 	return `{"timestamp":"` + issue2836Stamp(at) + `","type":"event_msg","payload":{"type":"user_message","message":"text"}}`
 }
@@ -58,6 +69,40 @@ func TestIssue2836CodexTurnTookInputSince(t *testing.T) {
 				issue2836UserItem("", later),
 			},
 			want: true,
+		},
+		{
+			name: "later untagged input with a text over 1 MiB",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				issue2836UserItem("", start.Add(250*time.Millisecond)),
+				issue2836LongUserItem("", later),
+			},
+			want: true,
+		},
+		{
+			name: "later input with a text over 1 MiB, tagged with the running turn after it",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				issue2836UserItem("turn-t", start.Add(250*time.Millisecond)),
+				issue2836LongUserItem("turn-t", later),
+			},
+			want: true,
+		},
+		{
+			name: "later input with a text over 1 MiB, tagged with another turn after it",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				issue2836UserItem("turn-t", start.Add(250*time.Millisecond)),
+				issue2836LongUserItem("turn-other", later),
+			},
+		},
+		{
+			name: "later input over 1 MiB cut off before its end",
+			lines: []string{
+				issue2836TurnStart("turn-t", start),
+				issue2836UserItem("", start.Add(250*time.Millisecond)),
+				strings.TrimSuffix(issue2836LongUserItem("", later), `"}]}}}`),
+			},
 		},
 		{
 			name: "older user_message events",
