@@ -399,9 +399,6 @@ type Instance struct {
 	// codexTurnEnd memoises the last read of the rollout's final turn event
 	// for the Codex idle-at-empty-prompt substate (#3483). Guarded by i.mu.
 	codexTurnEnd codexTurnEndMemo
-	// codexTurnStart memoises the last search of a rollout for its newest
-	// turn start (codex_turn_start.go). Guarded by i.mu.
-	codexTurnStart codexTurnStartMemo
 	// pendingCodexRestartWarning is consumed by UI/CLI after Restart() succeeds.
 	// It is intentionally transient and never persisted.
 	pendingCodexRestartWarning string `json:"-"`

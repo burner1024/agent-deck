@@ -57,9 +57,9 @@ func TestCodexMarkerClearsWhenTheRunningTurnStartIsFarBehind(t *testing.T) {
 	}
 	began = time.Now()
 	if again, err := inst.LatestCodexTurnGeneration(); err != nil || again != generation {
-		t.Fatalf("memoised read = %q, %v", again, err)
+		t.Fatalf("repeat read = %q, %v", again, err)
 	}
-	memoised := time.Since(began)
+	repeat := time.Since(began)
 
 	evidence := CodexSubmissionEvidence{TookInputSince: inst.CodexTurnTookInputSince}
 	began = time.Now()
@@ -71,8 +71,8 @@ func TestCodexMarkerClearsWhenTheRunningTurnStartIsFarBehind(t *testing.T) {
 	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
 		t.Fatalf("reconciled marker still exists: %v", statErr)
 	}
-	t.Logf("rollout %d bytes: newest turn start cold %v, memoised %v; reconcile with the input pass %v",
-		info.Size(), cold, memoised, reconciled)
+	t.Logf("rollout %d bytes: newest turn start %v, repeated %v; reconcile with the input pass %v",
+		info.Size(), cold, repeat, reconciled)
 
 	// A later attempt the turn has not taken up stays refused.
 	later, err := PrepareCodexSubmissionMarker(inst.ID, thread, generation, markerAt.Add(time.Hour))

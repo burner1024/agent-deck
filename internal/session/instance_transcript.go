@@ -259,13 +259,8 @@ func (i *Instance) codexBoundIdleSince() (since time.Time, idle bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	memo := i.codexTurnMemo()
-	turnID, _, end, err := codexNewestTurnSpan(path, memo)
-	if err != nil {
-		return time.Time{}, false
-	}
-	i.keepCodexTurnMemo(memo)
-	if turnID == "" || end.IsZero() {
+	turnID, _, end, err := codexNewestTurnSpan(path)
+	if err != nil || turnID == "" || end.IsZero() {
 		return time.Time{}, false
 	}
 	return end, true
@@ -285,12 +280,7 @@ func (i *Instance) CodexTurnEndedBy(generation string, at time.Time) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	memo := i.codexTurnMemo()
-	ended, err := codexRolloutTurnEndedBy(path, memo, turnID, at)
-	if err == nil {
-		i.keepCodexTurnMemo(memo)
-	}
-	return ended, err
+	return codexRolloutTurnEndedBy(path, turnID, at)
 }
 
 func (i *Instance) getCodexLastResponse() (*ResponseOutput, error) {
@@ -343,14 +333,9 @@ func (i *Instance) LatestCodexTurnGeneration() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	memo := i.codexTurnMemo()
-	turnID, err := codexRolloutNewestTurnID(path, memo)
-	if err != nil {
+	turnID, err := codexRolloutNewestTurnID(path)
+	if err != nil || turnID == "" {
 		return "", err
-	}
-	i.keepCodexTurnMemo(memo)
-	if turnID == "" {
-		return "", nil
 	}
 	return i.CodexSessionID + ":" + turnID, nil
 }
@@ -369,12 +354,7 @@ func (i *Instance) CodexTurnTookInputSince(generation string, since time.Time) (
 	if err != nil {
 		return false, err
 	}
-	memo := i.codexTurnMemo()
-	took, err := codexRolloutTurnTookInputSince(path, memo, turnID, since)
-	if err == nil {
-		i.keepCodexTurnMemo(memo)
-	}
-	return took, err
+	return codexRolloutTurnTookInputSince(path, turnID, since)
 }
 
 // GetLastResponseBestEffortChecked is the collision-aware variant of

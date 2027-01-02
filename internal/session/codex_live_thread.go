@@ -178,7 +178,7 @@ func (i *Instance) CodexSuccessorThread() (id string, pending bool) {
 	if err != nil {
 		return "", false
 	}
-	turnID, startedAt, _, err := codexNewestTurnSpan(path, nil)
+	turnID, startedAt, _, err := codexNewestTurnSpan(path)
 	if err != nil || turnID == "" || startedAt.IsZero() || !startedAt.After(boundIdleSince) {
 		return "", false
 	}

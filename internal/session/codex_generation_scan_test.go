@@ -1,34 +1,41 @@
 package session
 
 import (
-	"bytes"
-	"io"
+	"bufio"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-// countingReaderAt counts the bytes a search reads.
-type countingReaderAt struct {
-	r    io.ReaderAt
-	read int64
+func scanTestTurnStart(id string) string {
+	return `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + id + `"}}`
 }
 
-func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	n, err := c.r.ReadAt(p, off)
-	c.read += int64(n)
-	return n, err
+// codexScanTestRollout places a rollout for thread where the instance looks
+// for it and returns its path.
+func codexScanTestRollout(t *testing.T, thread string) string {
+	t.Helper()
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	path := filepath.Join(codexHome, "sessions", "2026", "12", "30", "rollout-2026-12-30T09-00-00-"+thread+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestFindCodexNewestTurnStartAcrossChunks(t *testing.T) {
-	start := func(id string) string {
-		return `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + id + `"}}`
-	}
+	start := scanTestTurnStart
 	// A record longer than a read chunk that names a turn start in its text.
 	compacted := `{"type":"compacted","payload":{"message":"` + strings.Repeat("z", 3<<20) +
 		`{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-fake\"}}"}}`
+	// The backward read's first chunk edge falls inside "task_started" of
+	// the newest start: a mark split by a chunk edge is still found.
+	edgeLine := start("turn-edge")
+	edgeTail := int(codexTurnReadChunkBytes) + strings.Index(edgeLine, "task_started") + 3 - len(edgeLine) - 1
 	tests := []struct {
 		name    string
 		content string
@@ -38,6 +45,8 @@ func TestFindCodexNewestTurnStartAcrossChunks(t *testing.T) {
 			content: start("turn-old") + "\n" + start("turn-real") + "\n" + compacted + "\n" + `{"type":"event_msg","payload":{"type":"agent_message"}}` + "\n"},
 		{name: "start across a chunk boundary", want: "turn-real",
 			content: strings.Repeat("x", 100) + "\n" + start("turn-real") + "\n" + strings.Repeat("y", int(codexTurnReadChunkBytes)-20) + "\n"},
+		{name: "mark split by a chunk edge", want: "turn-edge",
+			content: start("turn-old") + "\n" + edgeLine + "\n" + strings.Repeat("x", edgeTail-1) + "\n"},
 		{name: "unterminated last line", want: "turn-last",
 			content: start("turn-real") + "\n" + start("turn-last")},
 		{name: "none", want: "",
@@ -46,97 +55,189 @@ func TestFindCodexNewestTurnStartAcrossChunks(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, found, _, err := findCodexNewestTurnStart(strings.NewReader(tc.content), 0, int64(len(tc.content)))
+			got, found, err := findCodexNewestTurnStart(strings.NewReader(tc.content), int64(len(tc.content)))
 			if err != nil || got.turnID != tc.want || found != (tc.want != "") {
 				t.Fatalf("got %q (found %v), err %v; want %q", got.turnID, found, err, tc.want)
 			}
-			if found && !strings.HasPrefix(tc.content[got.offset:], start(tc.want)) {
-				t.Fatalf("offset %d does not begin the start line", got.offset)
+			if found && tc.content[got.offset:got.end] != start(tc.want) {
+				t.Fatalf("span [%d, %d) is not the start line", got.offset, got.end)
 			}
 		})
 	}
 }
 
-func TestCodexTurnStartMemoReadsOnlyWhatWasAppended(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	start := func(id string) string {
-		return `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + id + `"}}`
+// The forward read finds an end record whose mark a chunk edge splits.
+func TestCodexTurnEndsAfterAcrossAChunkEdge(t *testing.T) {
+	startLine := scanTestTurnStart("turn-f")
+	ended := time.Date(2026, 12, 30, 9, 30, 0, 0, time.UTC)
+	endLine := unacceptedTurnEndRecord("task_complete", "turn-f", ended)
+	filler := int(codexTurnReadChunkBytes) - strings.Index(endLine, "task_complete") - 4
+	content := startLine + "\n" + strings.Repeat("x", filler-1) + "\n" + endLine + "\n"
+	if edge := len(startLine) + int(codexTurnReadChunkBytes); !strings.Contains(content[edge-6:edge+6], "task_co") {
+		t.Fatalf("fixture: the chunk edge does not split the mark: %q", content[edge-6:edge+6])
 	}
-	filler := strings.Repeat(`{"type":"event_msg","payload":{"type":"agent_message","message":"`+strings.Repeat("x", 1000)+`"}}`+"\n", 4096)
-	appendTo := func(s string) {
-		t.Helper()
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.WriteString(s); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
+	r := strings.NewReader(content)
+	start, found, err := findCodexNewestTurnStart(r, int64(len(content)))
+	if err != nil || !found {
+		t.Fatalf("start: found %v, err %v", found, err)
 	}
-	memo := &codexTurnStartMemo{}
-	search := func() (string, int64) {
-		t.Helper()
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			t.Fatal(err)
-		}
-		counter := &countingReaderAt{r: f}
-		got, found, err := newestCodexTurnStart(counter, path, info, memo)
-		if err != nil || !found {
-			t.Fatalf("search: found %v, err %v", found, err)
-		}
-		return got.turnID, counter.read
-	}
-
-	appendTo(start("turn-a") + "\n" + filler)
-	if id, read := search(); id != "turn-a" || read < int64(len(filler)) {
-		t.Fatalf("first search: %q after %d bytes", id, read)
-	}
-	appendTo(filler)
-	if id, read := search(); id != "turn-a" || read > int64(len(filler))+codexTurnReadChunkBytes {
-		t.Fatalf("after an append: %q after %d bytes; want turn-a reading about %d", id, read, len(filler))
-	}
-	if id, read := search(); id != "turn-a" || read > int64(len(start("turn-a")))+1 {
-		t.Fatalf("unchanged file: %q after %d bytes; want only the remembered line checked", id, read)
-	}
-	appendTo(start("turn-b"))
-	if id, _ := search(); id != "turn-b" {
-		t.Fatalf("unterminated newer start: %q", id)
-	}
-	appendTo("\n" + filler)
-	if id, _ := search(); id != "turn-b" {
-		t.Fatalf("terminated newer start: %q", id)
-	}
-	// Rewritten in place: the remembered line is gone, so the whole file is searched.
-	if err := os.WriteFile(path, []byte(filler+start("turn-c")+"\n"+filler+filler+filler), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if id, _ := search(); id != "turn-c" {
-		t.Fatalf("rewritten rollout: %q", id)
-	}
-	if memo.start.turnID != "turn-c" || !bytes.Equal(memo.start.line, []byte(start("turn-c"))) {
-		t.Fatalf("memo remembers %q, want turn-c", memo.start.turnID)
+	newest, readable, err := codexTurnEndsAfter(r, start, int64(len(content)))
+	if err != nil || !newest.Equal(ended) || !readable.Equal(ended) {
+		t.Fatalf("ends = %v, %v, err %v; want %v", newest, readable, err, ended)
 	}
 }
 
-// A turn whose start is far behind is read as ended once its end is
-// appended, after the instance memoised the start.
-func TestCodexTurnEndedByFarFromItsStart(t *testing.T) {
-	codexHome := t.TempDir()
-	t.Setenv("CODEX_HOME", codexHome)
-	const thread = "thread-long-end"
-	path := filepath.Join(codexHome, "sessions", "2026", "12", "30", "rollout-2026-12-30T09-00-00-"+thread+".jsonl")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// A rollout rewritten in place (same inode, the earlier newest start at the
+// same offset) with a newer start before the earlier read's end: the next read
+// finds the newer start. A read that resumed from where the earlier one ended
+// kept the stale start, and a marker fenced on the newer turn could then be
+// cleared as if a turn after it had been accepted.
+func TestCodexTurnGenerationAfterAnInPlaceRewrite(t *testing.T) {
+	const thread = "thread-rewrite"
+	path := codexScanTestRollout(t, thread)
+	filler := strings.Repeat(`{"type":"event_msg","payload":{"type":"agent_message","message":"`+strings.Repeat("x", 1000)+`"}}`+"\n", 2048)
+	if err := os.WriteFile(path, []byte(scanTestTurnStart("turn-a")+"\n"+filler), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := &Instance{ID: "instance-rewrite", Tool: "codex", CodexSessionID: thread}
+	if got, err := inst.LatestCodexTurnGeneration(); err != nil || got != thread+":turn-a" {
+		t.Fatalf("first read = %q, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte(scanTestTurnStart("turn-a")+"\n"+scanTestTurnStart("turn-b")+"\n"+filler+filler), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || after.Size() <= before.Size() {
+		t.Fatalf("fixture: want the same file, grown; same %v, %d -> %d bytes", os.SameFile(before, after), before.Size(), after.Size())
+	}
+	if got, err := inst.LatestCodexTurnGeneration(); err != nil || got != thread+":turn-b" {
+		t.Fatalf("after the rewrite = %q, %v; want turn-b", got, err)
+	}
+}
+
+// The span keeps the newest end record's own time: an unreadable one reads as
+// not ended, so a successor thread is not adopted on it.
+func TestCodexNewestTurnSpanNewestEndUnreadable(t *testing.T) {
+	path := writeUnacceptedRollout(t,
+		issue2836TurnStart("turn-prior", unacceptedTurnStart),
+		unacceptedTurnEndRecord("task_complete", "turn-prior", unacceptedTurnEnd),
+		`{"timestamp":"later","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-prior"}}`,
+	)
+	turnID, start, end, err := codexNewestTurnSpan(path)
+	if err != nil || turnID != "turn-prior" || !start.Equal(unacceptedTurnStart) || !end.IsZero() {
+		t.Fatalf("span = %q %v %v, err %v; want turn-prior from %v, end zero", turnID, start, end, err, unacceptedTurnStart)
+	}
+}
+
+// writeCodexScanLine writes prefix, n filler bytes and suffix as one line
+// without holding the line in memory.
+func writeCodexScanLine(t *testing.T, w *bufio.Writer, prefix string, n int, filler byte, suffix string) {
+	t.Helper()
+	piece := strings.Repeat(string(filler), 1<<20)
+	if _, err := w.WriteString(prefix); err != nil {
+		t.Fatal(err)
+	}
+	for ; n > 0; n -= len(piece) {
+		if _, err := w.WriteString(piece[:min(n, len(piece))]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.WriteString(suffix + "\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The turn readers hold no whole record: a rollout with two 48 MiB records
+// that name turn starts, inputs and ends in their text (a compaction and a
+// pasted prompt that the running turn took up) is read within a bound far
+// below one record's size.
+func TestCodexTurnReadersBoundMemoryOnOversizedRecords(t *testing.T) {
+	const thread = "thread-oversized"
+	const huge = 48 << 20
+	path := codexScanTestRollout(t, thread)
+	start := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	markerAt := start.Add(time.Minute)
+	ended := start.Add(time.Hour)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	for _, line := range []string{
+		issue2836TurnStart("turn-big", start),
+		issue2836UserItem("turn-big", start.Add(time.Second)),
+		`{"timestamp":"` + issue2836Stamp(start.Add(2*time.Second)) + `","type":"response_item","payload":{"type":"reasoning"}}`,
+	} {
+		if _, err := w.WriteString(line + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCodexScanLine(t, w, `{"timestamp":"`+issue2836Stamp(start.Add(3*time.Second))+`","type":"compacted","payload":{"message":"task_started user_message UserMessage task_complete `, huge, 'z', `"}}`)
+	writeCodexScanLine(t, w, `{"timestamp":"`+issue2836Stamp(markerAt.Add(time.Second))+`","type":"event_msg","payload":{"type":"user_message","message":"`, huge, 'u', `"}}`)
+	if _, err := w.WriteString(unacceptedTurnEndRecord("task_complete", "turn-big", ended) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	inst := &Instance{ID: "instance-oversized", Tool: "codex", CodexSessionID: thread}
+	generation := thread + ":turn-big"
+	const bound = 32 << 20
+	measure := func(name string, read func() (bool, error)) {
+		t.Helper()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		ok, err := read()
+		runtime.ReadMemStats(&after)
+		if err != nil || !ok {
+			t.Fatalf("%s: %v, err %v", name, ok, err)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > bound {
+			t.Fatalf("%s allocated %d bytes for %d-byte records; want at most %d", name, allocated, huge, bound)
+		}
+	}
+	measure("newest turn start", func() (bool, error) {
+		got, err := inst.LatestCodexTurnGeneration()
+		return got == generation, err
+	})
+	measure("input since the marker", func() (bool, error) { return inst.CodexTurnTookInputSince(generation, markerAt) })
+	measure("turn end", func() (bool, error) { return inst.CodexTurnEndedBy(generation, ended) })
+}
+
+// A record longer than the decoded head whose turn id lies beyond that head
+// is an error, never a turn start skipped for an older one.
+func TestCodexOversizedTurnStartWithoutItsTurnIDFailsClosed(t *testing.T) {
+	const thread = "thread-hidden-turn"
+	path := codexScanTestRollout(t, thread)
+	content := scanTestTurnStart("turn-old") + "\n" +
+		`{"timestamp":"2026-12-30T09:00:00.000Z","type":"event_msg","payload":{"type":"task_started","blob":"` +
+		strings.Repeat("b", int(codexRecordHeadBytes)+1) + `","turn_id":"turn-hidden"}}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst := &Instance{ID: "instance-hidden-turn", Tool: "codex", CodexSessionID: thread}
+	got, err := inst.LatestCodexTurnGeneration()
+	if err == nil || !strings.Contains(err.Error(), "turn id") {
+		t.Fatalf("generation = %q, err = %v; want an error naming the turn id", got, err)
+	}
+}
+
+// A turn whose start is far behind is read as ended once its end is appended.
+func TestCodexTurnEndedByFarFromItsStart(t *testing.T) {
+	const thread = "thread-long-end"
+	path := codexScanTestRollout(t, thread)
 	start := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
 	markerAt := start.Add(2 * time.Second)
 	writeLongTurnRollout(t, path, start, markerAt)
